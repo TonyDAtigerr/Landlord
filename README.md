@@ -412,6 +412,7 @@ Run `./recon.sh -h` for the built-in help. Full flag list:
 | `--active-modules` | "M ..." | Override the active-scan BBOT modules entirely. |
 | `--no-config-tuning` | | Don't apply the quieter/faster active-scan config (WAF avoidance, bounded spider, etc.). |
 | `--dns-qps` | N | DNS queries/sec for brute forcing (default: 500). |
+| `--secrets` | FILE | API keys for this run, in `secrets.yml` format. Applied to every BBOT call, on top of `~/.config/bbot/secrets.yml`. Handy for per-client or per-engagement key sets. |
 | `--no-serve` | | Do everything but don't launch the bscope dashboard; prints the command to launch it yourself. |
 | `--bscope-port` | N | Port for the bscope dashboard (default: 7373). |
 | `-y` | | Non-interactive: skip the pause before the active scan. |
@@ -888,6 +889,19 @@ commented version of that file:
 ```bash
 bbot --reset-secrets   # regenerates ~/.config/bbot/secrets.yml, backs up the old one to .bak
 ```
+
+To use a different key file for one run (a per-engagement set, say) without
+touching your home config, pass it to `recon.sh`:
+
+```bash
+./recon.sh -s scope_ips.txt -d domains.txt --secrets ~/keys/acme_secrets.yml
+```
+
+The file uses the same format as `secrets.yml`. BBOT's `-c` only accepts inline
+`key=value` pairs, not a file, so `recon.sh` wraps the file as a BBOT preset
+(under `config:`) in a private temp file that is deleted on exit, and adds it to
+every BBOT call's `-p` list. Keys in it override the same keys in
+`~/.config/bbot/secrets.yml`; anything it leaves out still comes from there.
 
 Keys can also be passed on the command line for a one-off run:
 `bbot -c modules.shodan_dns.api_key=KEY`.

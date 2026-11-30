@@ -57,6 +57,9 @@
 #   --no-config-tuning  don't apply the quieter/faster active-scan config
 #                   (recursive-mutation off, WAF avoidance, bounded spider, etc.)
 #   --dns-qps N     DNS queries/sec for brute forcing (default: 500)
+#   --secrets FILE  BBOT API keys for this run, in secrets.yml format
+#                   (top-level "modules:"). Layered over ~/.config/bbot/secrets.yml
+#                   for every BBOT call (seed prep, passive, active).
 #   --no-serve      do everything but don't launch the bscope dashboard
 #   --bscope-port N bscope port (default: 7373)
 #   -y              non-interactive: don't pause before the active scan
@@ -70,7 +73,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 SCOPE="" ; OUT="" ; CLIENT="" ; ASSESSOR="" ; GCP=0
 PASSIVE_ONLY=0 ; ACTIVE_ONLY=0 ; MODE="" ; NO_SERVE=0 ; YES=0 ; DNS_QPS=500 ; BSCOPE_PORT=7373
-DEEP=0
+DEEP=0 ; SECRETS=""
 # Standard active scan: solid coverage without the loudest modules.
 STD_PRESETS="web-heavy nuclei web-screenshots"
 STD_MODULES="portscan fingerprintx baddns"
@@ -132,6 +135,7 @@ while [ $# -gt 0 ]; do
     --active-modules) ACTIVE_MODULES=$2; MODULES_SET=1; shift 2 ;;
     --no-config-tuning) ACTIVE_CONFIG=(); shift ;;
     --dns-qps) DNS_QPS=$2; shift 2 ;;
+    --secrets) SECRETS=$2; shift 2 ;;
     --no-serve) NO_SERVE=1; shift ;;
     --bscope-port) BSCOPE_PORT=$2; shift 2 ;;
     -y) YES=1; shift ;;
@@ -156,6 +160,28 @@ fi
 have bbot || die "bbot not found. Install it: pipx install bbot"
 have python3 || die "python3 not found."
 
+# --secrets: BBOT's -c only takes inline key=value pairs, but -p takes a preset
+# YAML file, and a preset's "config:" block is merged into BBOT's config. So wrap
+# the secrets file under "config:" in a private temp preset (deleted on exit) and
+# add it to every BBOT call's -p list. A file that is already a preset (has a
+# top-level "config:") is used as-is. -p is a single list - passing -p twice
+# would drop the first - so SECRETS_PRESET is appended to the existing -p values.
+SECRETS_PRESET=()
+if [ -n "$SECRETS" ]; then
+  [ -f "$SECRETS" ] || die "Secrets file not found: $SECRETS"
+  if grep -q '^config:' "$SECRETS"; then
+    SECRETS_PRESET=("$SECRETS")
+  else
+    SECRETS_TMP=$(umask 077; mktemp "${TMPDIR:-/tmp}/recon_secrets.XXXXXX")       || die "Could not create a temp file for --secrets."
+    trap 'rm -f "$SECRETS_TMP"' EXIT
+    { echo "config:"; grep -v '^---' "$SECRETS" | sed 's/^/  /'; } > "$SECRETS_TMP"
+    # BBOT recognizes preset files by extension
+    mv "$SECRETS_TMP" "$SECRETS_TMP.yml" && SECRETS_TMP="$SECRETS_TMP.yml"
+    SECRETS_PRESET=("$SECRETS_TMP")
+  fi
+  err "[*] Using BBOT API keys from $SECRETS"
+fi
+
 # ==================================================================
 # STEP 0: Seed prep (no -d given) - scope IPs -> hostnames -> root domains
 # ==================================================================
@@ -175,7 +201,7 @@ if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
   err "    sslcert connects to the scope IPs on TLS ports to read certificates."
 
   HN_IPS="$PREP/hostnames_ips.txt"
-  bbot -t "$SCOPE" -m sslcert shodan_idb viewdns rapiddns hackertarget \
+  bbot -t "$SCOPE" -m sslcert shodan_idb viewdns rapiddns hackertarget        ${SECRETS_PRESET[@]:+-p "${SECRETS_PRESET[@]}"} \
        --brief --event-types DNS_NAME IP_ADDRESS -y \
     | sort -u > "$HN_IPS" \
     || die "Seed-prep BBOT scan failed."
@@ -409,7 +435,7 @@ PASSIVE_DIR="$OUT/01_passive"
 # -t scope + seeds: scope is the IPs, seeds are the domains BBOT starts from.
 # -rf passive keeps BBOT from touching the client. -em viewdns drops noisy reverse WHOIS.
 bbot -t "$SCOPE" -s "$SEEDS" \
-     -p subdomain-enum -rf passive -em viewdns \
+     -p subdomain-enum "${SECRETS_PRESET[@]}" -rf passive -em viewdns \
      -c dns.brute_threads="$DNS_QPS" \
      -n passive -o "$PASSIVE_DIR" -y \
   || die "Passive BBOT scan failed."
@@ -657,7 +683,7 @@ ACTIVE_DIR="$OUT/03_active"
 if [ "$MODE" = active ]; then SCAN_SCOPE_T="$SCOPE"; else SCAN_SCOPE_T="$ACTIVE_TARGETS"; fi
 # shellcheck disable=SC2086
 bbot -t "$SCAN_SCOPE_T" -s "$ACTIVE_TARGETS" \
-     -p $ACTIVE_PRESETS -m $ACTIVE_MODULES \
+     -p $ACTIVE_PRESETS "${SECRETS_PRESET[@]}" -m $ACTIVE_MODULES \
      ${ACTIVE_CONFIG:+-c "${ACTIVE_CONFIG[@]}"} \
      --strict-scope \
      -n active -o "$ACTIVE_DIR" -y \
