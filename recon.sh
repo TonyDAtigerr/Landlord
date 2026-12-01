@@ -2,7 +2,7 @@
 # recon.sh - end-to-end external recon built entirely on BBOT.
 #
 # Pipeline (full / "passive + active" mode):
-#   1. Passive discovery  (BBOT subdomain-enum, passive only) on the seed domains
+#   1. Passive discovery  (BBOT subdomain-enum + dehashed, passive only) on the seed domains
 #   2. Scope verification (landlord.py) on everything found, against scope_ips.txt
 #   3. Active coverage     (BBOT, loud web + nuclei + screenshots) on the
 #                          in-scope hosts landlord confirmed - nothing else
@@ -430,12 +430,14 @@ if [ "$MODE" != active ]; then
 # ==================================================================
 # STEP 1: Passive discovery
 # ==================================================================
-err "### STEP 1/4  Passive discovery (BBOT subdomain-enum, passive only)"
+err "### STEP 1/4  Passive discovery (BBOT subdomain-enum + dehashed, passive only)"
 PASSIVE_DIR="$OUT/01_passive"
 # -t scope + seeds: scope is the IPs, seeds are the domains BBOT starts from.
 # -rf passive keeps BBOT from touching the client. -em viewdns drops noisy reverse WHOIS.
+# -m dehashed searches DeHashed for leaked credentials on the seed domains. It's
+# API-only, isn't in the subdomain-enum preset, and is skipped when no key is set.
 bbot -t "$SCOPE" -s "$SEEDS" \
-     -p subdomain-enum "${SECRETS_PRESET[@]}" -rf passive -em viewdns \
+     -p subdomain-enum "${SECRETS_PRESET[@]}" -m dehashed -rf passive -em viewdns \
      -c dns.brute_threads="$DNS_QPS" \
      -n passive -o "$PASSIVE_DIR" -y \
   || die "Passive BBOT scan failed."
@@ -449,6 +451,12 @@ jq -r 'select(.type=="DNS_NAME") | .data' "$PASSIVE_JSON" \
   | tr 'A-Z' 'a-z' | sed 's/\.$//; s/^\*\.//' | awk 'NF && !seen[$0]++' | sort > "$ALL_HOSTS"
 HOST_COUNT=$(wc -l < "$ALL_HOSTS" | tr -d ' ')
 err "[+] Discovered $HOST_COUNT unique hostname(s) -> $ALL_HOSTS"
+# Leaked credentials (DeHashed). bscope shows them in the passive output.
+CRED_COUNT=$(jq -r 'select(.type=="PASSWORD" or .type=="HASHED_PASSWORD" or .type=="USERNAME") | .type' \
+  "$PASSIVE_JSON" 2>/dev/null | wc -l | tr -d ' ')
+if [ "${CRED_COUNT:-0}" -gt 0 ]; then
+  err "[+] Leaked credentials found: $CRED_COUNT -> view with: $BSCOPE $PASSIVE_JSON"
+fi
 [ "$HOST_COUNT" -gt 0 ] || die "No hostnames discovered; nothing to check."
 
 # ==================================================================
