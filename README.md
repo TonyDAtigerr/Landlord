@@ -21,7 +21,7 @@ scope.
 | --- | --- |
 | `recon.sh` | Runs the whole pipeline end to end. |
 | `landlord.py` | Resolves hostnames and sorts each IP into in scope, cloud (Azure/AWS/GCP), out of scope, or unresolved. Writes the client's Excel scope report. |
-| `bscope.py` | Local web dashboard for triaging BBOT findings, with assets, URLs, emails and screenshots. Exports to CSV, AttackForge and PlexTrac. |
+| `bscope.py` | Local web dashboard for triaging BBOT findings, with assets, URLs, emails and screenshots. Exports to Markdown, CSV, JSON and Excel. |
 | `report.py` | Turns the findings you triaged in bscope into an HTML or Markdown client report. |
 
 ```
@@ -40,6 +40,34 @@ domains ─▶ 1. DISCOVER ─▶ 2. VERIFY SCOPE ─▶ 3. ACTIVE SCAN ─▶ 4
    enforced twice: by landlord's classification and by BBOT's `--strict-scope`.
 4. **Triage.** Mark findings confirmed, false positive or reported in bscope.
 5. **Report.** report.py writes up the findings you confirmed.
+
+### How scope is verified
+
+landlord.py downloads the cloud providers' published IP ranges, resolves every
+discovered hostname, and checks each IP in this order. The first match wins:
+
+| Order | Check | Range source | Result |
+| --- | --- | --- | --- |
+| 1 | Your scope file | `-s scope_ips.txt` | **In scope.** Gets scanned. |
+| 2 | Azure Public | Microsoft Service Tags JSON | **Cloud.** Goes to the client to confirm. |
+| 3 | AWS | `ip-ranges.amazonaws.com/ip-ranges.json` | **Cloud.** Goes to the client to confirm. |
+| 4 | Google Cloud (only with `--gcp`) | `gstatic.com/ipranges/cloud.json` | **Cloud.** Goes to the client to confirm. |
+| 5 | Anything else | | **Out of scope.** Goes to the client to confirm. |
+
+- **Your scope always wins.** An IP in your scope file counts as in scope even
+  if it's also in a cloud range.
+- **Cloud hosts are never scanned automatically.** A cloud IP may belong to
+  another customer of that provider. These hosts go into
+  `out_of_scope_for_client.xlsx` with the provider and the matching service
+  and region, e.g. AWS `CLOUDFRONT/GLOBAL`.
+- **Nothing goes to the client's servers.** landlord downloads the range files
+  from Microsoft, Amazon and Google and looks up hostnames through your normal
+  DNS resolver. The files are cached for 7 days in `~/.cache/landlord/`.
+  `landlord.py --refresh` downloads fresh copies.
+- **When it runs:** in passive-only and passive + active mode, between
+  discovery and the active scan. **`--active-only` skips it**, so cloud ranges
+  aren't checked and only BBOT's `--strict-scope` against your scope file
+  limits the scan.
 
 ---
 
@@ -128,16 +156,40 @@ Run everything from your engagement folder. All output lands there (or in
 # 2. Run the pipeline
 ./recon.sh -s scope_ips.txt -d domains.txt -c "Client Name" -a "Your Company"
 
-# 3. Triage in the dashboard it opens (http://127.0.0.1:7373)
+# 3. Triage in the dashboard it opens (http://127.0.0.1:7373).
+#    Closed it? Reopen it with:
+./bscope.sh
 
-# 4. Write the report from your triage
-./report.py 03_active/active/output.json \
+# 4. Write the report from your triage (recon.sh prints this path at the end)
+./report.py 03_active/active_<RUN_ID>/output.json \
     --client "Client Name" --assessor "Your Company" -o client_report.html
 ```
 
 `recon.sh` asks which mode to run (passive only, passive + active, or active
 only) and **pauses before the active scan** to show how many hosts it will
 touch.
+
+### Running more than once
+
+Every run gets a **run ID** (its start time, e.g. `20261201_143000`) and its own
+BBOT folders, so runs never overwrite or mix with each other:
+
+```
+01_passive/passive_20261201_143000/output.json
+03_active/active_20261201_143000/output.json
+```
+
+- **`runs.txt`** lists every run in the folder: when it ran, the mode, the
+  results, and the command to reopen it.
+- **`./bscope.sh`** reopens the dashboard for the newest run.
+  `./bscope.sh 20261201_143000` opens a specific run, and `./bscope.sh passive`
+  opens the newest passive scan (DeHashed credentials). Extra options go to
+  bscope, e.g. `./bscope.sh --port 8080`.
+- **Your triage is saved per run**, next to that run's `output.json`, so
+  closing the dashboard loses nothing. To see what's new since an earlier run,
+  use `./bscope.sh --compare 03_active/active_<OLD_RUN_ID>/output.json`.
+- The lists and reports in the top folder (`scope_report.xlsx`,
+  `active_targets.txt`, ...) always reflect the latest run.
 
 ### Pick your starting point
 
@@ -181,7 +233,8 @@ vim domains.txt affiliate_root_domains.txt crtsh_candidates.txt  # 2. review the
 # 4. send out_of_scope_for_client.xlsx; add any IPs they approve to scope.txt
 ../Landlord/recon.sh -s scope.txt -d domains.txt --active-only \
   -c "Acme Corp" -a "Our Company"                                # 5. scan + triage
-../Landlord/report.py 03_active/active/output.json \
+./bscope.sh                                                      # reopen triage if needed
+../Landlord/report.py 03_active/active_<RUN_ID>/output.json \
   --client "Acme Corp" --assessor "Our Company" -o client_report.html   # 6. report
 ```
 
@@ -316,10 +369,14 @@ can paste them straight into the next command.
 - `seed_inscope_*.txt`, `affiliate_*.txt`, `root_domains.txt`,
   `azmap_domains.txt`, `hostnames_ips.txt`: the working data behind them.
 
+**Runs**
+- `runs.txt`: every run in this folder, with its run ID and output paths.
+- `bscope.sh`: reopens the triage dashboard for any run.
+
 **Raw**
-- `01_passive/`, `03_active/`: BBOT output. `03_active/active/output.json` is
-  what bscope and report.py read. Leaked credentials from DeHashed are in
-  `01_passive/passive/output.json`, so open that file in bscope to see them.
+- `01_passive/passive_<RUN_ID>/`, `03_active/active_<RUN_ID>/`: BBOT output,
+  one folder per run. The active `output.json` is what bscope and report.py
+  read. DeHashed credentials are in the passive one (`./bscope.sh passive`).
 - `all_hostnames.txt`, `scope_check.json`: intermediate data.
 
 ---
@@ -466,6 +523,8 @@ and a little stdlib Python. Useful for checking a result, debugging a run, or
 running one stage yourself. The examples assume `scope_ips.txt` and
 `domains.txt` are in your engagement folder, which is also the output folder
 (`OUT=.`).
+recon.sh names its BBOT scans `passive_<RUN_ID>` and `active_<RUN_ID>`. The
+examples below use plain `passive` and `active`.
 
 <details>
 <summary><b>Seed prep: starting from IPs only</b></summary>
@@ -751,10 +810,6 @@ For triage, open `findings.tsv` in a spreadsheet and add Status and Notes
 columns. bscope's statuses are new, triaging, confirmed, false positive, not
 exploitable, reviewed and reported.
 
-**AttackForge export:** BBOT stores nuclei results as text, so bscope rebuilds
-nuclei's JSON from it. For the original JSON, run nuclei yourself:
-`nuclei -l active_targets.txt -jsonl -o nuclei.jsonl`.
-
 </details>
 
 <details>
@@ -763,8 +818,8 @@ nuclei's JSON from it. For the original JSON, run nuclei yourself:
 report.py takes the findings marked confirmed, reviewed or reported, sorts them
 by severity, and writes each one up with its host, URL, description and your
 notes. By hand: filter your triage spreadsheet on those statuses, sort by
-severity, and use bscope's generic writeups (Description, Attack Scenario,
-Remediation) as the structure for each finding.
+severity, and write each finding up as Description, Attack Scenario and
+Remediation.
 
 </details>
 
