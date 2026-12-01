@@ -25,6 +25,8 @@ out_of_scope_*.xlsx
 client_report.*
 report.html
 report.md
+runs.txt
+bscope.sh
 
 # Secrets
 secrets.yml

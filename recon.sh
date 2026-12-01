@@ -359,6 +359,61 @@ OUT="${OUT:-.}"
 mkdir -p "$OUT" || die "Could not create output dir: $OUT"
 OUT=$(cd "$OUT" && pwd)
 
+# Each run gets its own BBOT folders (01_passive/passive_<RUN_ID>,
+# 03_active/active_<RUN_ID>). BBOT appends to an existing output.json, so
+# reusing one name would mix runs together. runs.txt records every run.
+RUN_ID=$(date +%Y%m%d_%H%M%S)
+RUNS_LOG="$OUT/runs.txt"
+log_run() {   # log_run STATUS
+  {
+    echo "$(date '+%Y-%m-%d %H:%M')  run $RUN_ID  mode=$MODE  $1"
+    [ -n "$PASSIVE_JSON" ] && echo "    passive: ${PASSIVE_JSON#"$OUT"/}"
+    [ -n "$ACTIVE_JSON" ]  && echo "    active : ${ACTIVE_JSON#"$OUT"/}"
+    [ -n "$ACTIVE_JSON" ]  && echo "    reopen : ./bscope.sh $RUN_ID"
+    echo ""
+  } >> "$RUNS_LOG"
+}
+PASSIVE_JSON="" ; ACTIVE_JSON=""
+
+# ./bscope.sh reopens the dashboard for any run in this folder, so closing the
+# dashboard (or the terminal) loses nothing. Rewritten every run.
+cat > "$OUT/bscope.sh" <<EOF
+#!/usr/bin/env bash
+# Reopen the bscope triage dashboard for a recon.sh run in this folder.
+#   ./bscope.sh                   newest active scan
+#   ./bscope.sh 20261201_143000   a specific run (run IDs are in runs.txt)
+#   ./bscope.sh passive           newest passive scan (DeHashed credentials)
+# Anything after that goes to bscope.py, e.g. --port 8080 or --compare FILE.
+# Your triage is saved next to each output.json, so it's all still there.
+BSCOPE="$BSCOPE"
+PORT=$BSCOPE_PORT
+EOF
+cat >> "$OUT/bscope.sh" <<'EOF'
+cd "$(dirname "$0")" || exit 1
+newest() { ls -1d $1 2>/dev/null | sort | tail -1; }
+SEL=""; if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then SEL=$1; shift; fi
+case "$SEL" in
+  "")      DIR=$(newest '03_active/active_*') ;;
+  passive) DIR=$(newest '01_passive/passive_*') ;;
+  *)       DIR=$(newest "03_active/active_$SEL"); [ -n "$DIR" ] || DIR=$(newest "01_passive/passive_$SEL") ;;
+esac
+if [ ! -f "$DIR/output.json" ]; then
+  echo "No scan found${SEL:+ for '$SEL'}. Runs in this folder:" >&2
+  ls -1d 03_active/active_* 01_passive/passive_* >&2 2>/dev/null
+  exit 1
+fi
+SHOTS=()
+for d in "$DIR/gowitness/screenshots" "$DIR/gowitness"; do
+  [ -d "$d" ] && { SHOTS=(--shots "$d"); break; }
+done
+echo "[*] Opening $DIR/output.json on http://127.0.0.1:$PORT (Ctrl-C to stop)" >&2
+# shellcheck disable=SC2086
+exec $BSCOPE "$DIR/output.json" "${SHOTS[@]}" --port "$PORT" "$@"
+EOF
+chmod +x "$OUT/bscope.sh"
+# How to call it in messages: ./bscope.sh here, or <dir>/bscope.sh with -o.
+if [ "$OUT" = "$PWD" ]; then RELAUNCH=./bscope.sh; else RELAUNCH="$OUT/bscope.sh"; fi
+
 # Expand the scope file to every individual IPv4/IPv6 address it covers, so we
 # can later tell which in-scope IPs no discovered hostname points at. Huge
 # ranges (e.g. a whole IPv6 /64) are skipped with a note - you can't enumerate
@@ -439,10 +494,10 @@ PASSIVE_DIR="$OUT/01_passive"
 bbot -t "$SCOPE" -s "$SEEDS" \
      -p subdomain-enum "${SECRETS_PRESET[@]}" -m dehashed -rf passive -em viewdns \
      -c dns.brute_threads="$DNS_QPS" \
-     -n passive -o "$PASSIVE_DIR" -y \
+     -n "passive_$RUN_ID" -o "$PASSIVE_DIR" -y \
   || die "Passive BBOT scan failed."
 
-PASSIVE_JSON="$PASSIVE_DIR/passive/output.json"
+PASSIVE_JSON="$PASSIVE_DIR/passive_$RUN_ID/output.json"
 [ -f "$PASSIVE_JSON" ] || die "Expected BBOT output not found: $PASSIVE_JSON"
 
 # Every hostname BBOT discovered -> flat list for landlord
@@ -455,7 +510,7 @@ err "[+] Discovered $HOST_COUNT unique hostname(s) -> $ALL_HOSTS"
 CRED_COUNT=$(jq -r 'select(.type=="PASSWORD" or .type=="HASHED_PASSWORD" or .type=="USERNAME") | .type' \
   "$PASSIVE_JSON" 2>/dev/null | wc -l | tr -d ' ')
 if [ "${CRED_COUNT:-0}" -gt 0 ]; then
-  err "[+] Leaked credentials found: $CRED_COUNT -> view with: $BSCOPE $PASSIVE_JSON"
+  err "[+] Leaked credentials found: $CRED_COUNT -> view with: $RELAUNCH passive"
 fi
 [ "$HOST_COUNT" -gt 0 ] || die "No hostnames discovered; nothing to check."
 
@@ -607,6 +662,7 @@ if [ "$MODE" = passive ]; then
   err "    For the client: $LAND_XLSX (full report)"
   err "                    $OOS_XLSX (out-of-scope / cloud hosts to confirm)"
   err "    Run the active scan later with the confirmed in-scope hosts."
+  log_run "passive only, $INSCOPE_COUNT host(s) in scope"
   exit 0
 fi
 fi   # end of passive discovery + scope verification (skipped in active mode)
@@ -670,7 +726,8 @@ fi
 if [ "$YES" != 1 ]; then
   if { : </dev/tty; } 2>/dev/null; then
     read -rp "Proceed with the active scan? [y/N] " go </dev/tty
-    [[ "$go" =~ ^[Yy] ]] || { err "[*] Stopped before active scan. Passive results and scope report are in $OUT."; exit 0; }
+    [[ "$go" =~ ^[Yy] ]] || { err "[*] Stopped before active scan. Passive results and scope report are in $OUT."
+                              log_run "stopped before the active scan"; exit 0; }
   else
     die "No terminal to confirm the active scan. Re-run with -y to allow it."
   fi
@@ -694,10 +751,10 @@ bbot -t "$SCAN_SCOPE_T" -s "$ACTIVE_TARGETS" \
      -p $ACTIVE_PRESETS "${SECRETS_PRESET[@]}" -m $ACTIVE_MODULES \
      ${ACTIVE_CONFIG:+-c "${ACTIVE_CONFIG[@]}"} \
      --strict-scope \
-     -n active -o "$ACTIVE_DIR" -y \
+     -n "active_$RUN_ID" -o "$ACTIVE_DIR" -y \
   || die "Active BBOT scan failed."
 
-ACTIVE_JSON="$ACTIVE_DIR/active/output.json"
+ACTIVE_JSON="$ACTIVE_DIR/active_$RUN_ID/output.json"
 [ -f "$ACTIVE_JSON" ] || die "Expected active output not found: $ACTIVE_JSON"
 err "[+] Active scan complete -> $ACTIVE_JSON"
 
@@ -719,7 +776,7 @@ fi
 
 # Find the screenshots gowitness produced, if any
 SHOTS_DIR=""
-for cand in "$ACTIVE_DIR/active/gowitness/screenshots" "$ACTIVE_DIR/active/gowitness"; do
+for cand in "$ACTIVE_DIR/active_$RUN_ID/gowitness/screenshots" "$ACTIVE_DIR/active_$RUN_ID/gowitness"; do
   [ -d "$cand" ] && { SHOTS_DIR=$cand; break; }
 done
 
@@ -738,9 +795,11 @@ err "[+] Active scan surfaced findings/vulnerabilities: ${VULN_COUNT:-0}"
 SHOTS_ARG=()
 [ -n "$SHOTS_DIR" ] && { SHOTS_ARG=(--shots "$SHOTS_DIR"); err "[+] Screenshots: $SHOTS_DIR"; }
 
+log_run "$ACTIVE_COUNT target(s), ${VULN_COUNT:-0} finding(s)"
+
 err ""
 err "==================================================================="
-echo " Done. Everything is in: $OUT" >&2
+echo " Done. Run $RUN_ID. Everything is in: $OUT" >&2
 if [ "$MODE" != active ]; then
   err "   FOR THE CLIENT:"
   err "     Scope report (Excel)      : $LAND_XLSX"
@@ -756,16 +815,18 @@ err "     Confirmed open ports      : $OUT/open_ports.txt"
 err "   RAW BBOT OUTPUT:"
 [ "$MODE" != active ]   && err "     Passive                   : $PASSIVE_JSON"
 err "     Active                    : $ACTIVE_JSON"
+err "   NEXT:"
+err "     Reopen the dashboard any time: $RELAUNCH   (all runs: ${RUNS_LOG})"
+err "     Write the report             : report.py $ACTIVE_JSON -o client_report.html"
 err "==================================================================="
 
 if [ "$NO_SERVE" = 1 ]; then
   err ""
-  err "[*] --no-serve set. Launch the dashboard yourself with:"
-  err "    $BSCOPE $ACTIVE_JSON ${SHOTS_ARG[*]} --port $BSCOPE_PORT"
+  err "[*] --no-serve set. Open the dashboard with: $RELAUNCH"
   exit 0
 fi
 
 err ""
-err "[*] Launching bscope triage dashboard (Ctrl-C to stop)..."
+err "[*] Launching bscope triage dashboard (Ctrl-C to stop, $RELAUNCH to reopen)..."
 # shellcheck disable=SC2086
 exec $BSCOPE "$ACTIVE_JSON" "${SHOTS_ARG[@]}" --port "$BSCOPE_PORT"
