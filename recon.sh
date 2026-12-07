@@ -837,9 +837,22 @@ fi
 
 if [ "$YES" != 1 ]; then
   if { : </dev/tty; } 2>/dev/null; then
-    read -rp "Proceed with the active scan? [y/N] " go </dev/tty
-    [[ "$go" =~ ^[Yy] ]] || { err "[*] Stopped before active scan. Passive results and scope report are in $OUT."
-                              log_run "stopped before the active scan"; exit 0; }
+    # BBOT can leave the terminal in an odd mode, and keys pressed (or terminal
+    # replies) during the long passive scan sit unread in the input buffer. Reset
+    # the terminal and throw that away, or it gets glued onto the answer and a
+    # typed "y" reads as "<junk>y".
+    stty sane </dev/tty 2>/dev/null
+    while IFS= read -r -s -t 0.1 -n 1 _ </dev/tty; do :; done
+    while :; do
+      read -rp "Proceed with the active scan? [y/N] " go </dev/tty || go=""
+      go=$(printf '%s' "$go" | tr -cd '[:alpha:]' | tr 'A-Z' 'a-z')
+      case "$go" in
+        y|yes) break ;;
+        ""|n|no) err "[*] Stopped before active scan. Passive results and scope report are in $OUT."
+                 log_run "stopped before the active scan"; exit 0 ;;
+        *) err "    Please type y or n." ;;
+      esac
+    done
   else
     die "No terminal to confirm the active scan. Re-run with -y to allow it."
   fi
