@@ -371,7 +371,7 @@ belong to separate businesses under separate contracts, so ask when in doubt.
 | `--deep` | | Loud, intrusive active scan (see below). |
 | `--active-preset` | "P ..." | Replace the active-scan BBOT presets. |
 | `--active-modules` | "M ..." | Replace the active-scan BBOT modules. |
-| `--no-config-tuning` | | Turn off the default scan tuning (WAF avoidance, bounded spider, etc.). |
+| `--no-config-tuning` | | Turn off the default scan tuning (WAF avoidance, bounded spider, low-memory settings, etc.). |
 | `--dns-qps` | N | DNS brute-force queries/sec (default 500). |
 | `--gcp` | | Also check Google Cloud ranges (Azure and AWS are always checked). |
 | `--trust-seeds` | | The client authorized the `-d` domains themselves. Scan each one even if its IPs aren't in the scope file. See [Client-supplied domains](#client-supplied-domains). |
@@ -537,6 +537,10 @@ bbot -t active_targets.txt -s active_targets.txt \
      --strict-scope -n active -o 03_active -y
 ```
 
+On a machine with under 8 GB of RAM, see
+[Small machines and running out of memory](#small-machines-and-running-out-of-memory)
+first.
+
 Results: `03_active/active/output.json`. Screenshots:
 `03_active/active/gowitness/`.
 
@@ -589,6 +593,42 @@ report.py reads findings through bscope.py, so keep the two in the same folder.
   trip the client's SOC. Slow down with `--dns-qps` and BBOT's web rate limits.
 - **Treat output as sensitive.** It maps the client's whole attack surface.
   Dispose of it according to your engagement's data-handling terms.
+
+### Small machines and running out of memory
+
+nuclei and the screenshot browsers can use more RAM than a small VM has. On a
+4 GB machine, nuclei alone can reach 1.5 GB. When Linux runs out of memory it
+kills a process, and systemd then closes the whole tmux pane or SSH session
+that process ran in. The scan, your shell and tmux all disappear.
+
+recon.sh guards against this:
+
+- **Each BBOT scan runs in its own systemd scope**, capped below your total
+  RAM. If the scan runs out of memory, only its own process (usually nuclei) is
+  killed, and the scan, recon.sh, your shell and tmux keep going. On older
+  systemd the scan stops instead, but your shell and tmux still survive. The
+  first lines of output show which applies.
+- **Under 8 GB of RAM**, the active scan runs nuclei with 10 templates at a
+  time instead of 25, in batches of 50 targets instead of 200, and uses 2
+  screenshot browsers. It's slower but uses much less memory.
+  `--no-config-tuning` turns this off.
+- **No swap?** recon.sh prints the commands to add a swap file. On a 4 GB
+  machine, 4 GB of swap is cheap insurance:
+
+  ```bash
+  sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab   # keep it after a reboot
+  ```
+
+Running BBOT yourself on a small machine, start it the same way:
+
+```bash
+systemd-run --user --scope --quiet -p OOMPolicy=continue -p OOMScoreAdjust=500 \
+  bbot ... -c modules.nuclei.concurrency=10 modules.nuclei.batch_size=50 modules.gowitness.threads=2
+```
+
+Still use tmux for long scans. Memory protection doesn't keep a scan running
+when your SSH connection drops.
 
 ### Cert Spotter looks stuck
 

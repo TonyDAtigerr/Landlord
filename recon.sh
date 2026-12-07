@@ -59,7 +59,14 @@
 #   --active-modules "M ..." override the active-scan modules entirely
 #                   (default: "portscan fingerprintx baddns")
 #   --no-config-tuning  don't apply the quieter/faster active-scan config
-#                   (recursive-mutation off, WAF avoidance, bounded spider, etc.)
+#                   (recursive-mutation off, WAF avoidance, bounded spider, and
+#                   the low-memory settings below)
+#
+# Memory: on a machine with under 8 GB of RAM the active scan runs nuclei and
+# the screenshot browsers with less parallelism. Every BBOT scan also runs in
+# its own systemd scope (when available) capped below the machine's RAM, so if
+# it runs out of memory only the scan's own process (usually nuclei) is killed -
+# never this script, your shell, your SSH session or tmux.
 #   --dns-qps N     DNS queries/sec for brute forcing (default: 500)
 #   --secrets FILE  BBOT API keys for this run, in secrets.yml format
 #                   (top-level "modules:"). Layered over ~/.config/bbot/secrets.yml
@@ -138,7 +145,7 @@ while [ $# -gt 0 ]; do
     --deep) DEEP=1; shift ;;
     --active-preset) ACTIVE_PRESETS=$2; PRESETS_SET=1; shift 2 ;;
     --active-modules) ACTIVE_MODULES=$2; MODULES_SET=1; shift 2 ;;
-    --no-config-tuning) ACTIVE_CONFIG=(); shift ;;
+    --no-config-tuning) ACTIVE_CONFIG=(); NO_TUNING=1; shift ;;
     --dns-qps) DNS_QPS=$2; shift 2 ;;
     --secrets) SECRETS=$2; shift 2 ;;
     --no-serve) NO_SERVE=1; shift ;;
@@ -164,6 +171,69 @@ fi
 [ -f "$SCOPE" ] || die "Scope file not found: $SCOPE"
 have bbot || die "bbot not found. Install it: pipx install bbot"
 have python3 || die "python3 not found."
+
+# ---------------------------------------------------------------- memory safety
+# nuclei and the screenshot browsers can use more RAM than a small VM has. When
+# the kernel's OOM killer then kills nuclei, systemd by default stops the whole
+# unit it ran in - the tmux pane or the SSH session - taking your shell and this
+# script with it. So every BBOT call runs in its own transient systemd scope:
+#   OOMPolicy=continue   an OOM kill inside the scan doesn't stop the rest of it
+#   MemoryMax            the scan is capped below total RAM (where the memory
+#                        controller is delegated), so the OOM kill stays inside
+#                        the scan instead of hitting the whole machine
+#   OOMScoreAdjust=500   if the machine does run out, the scan is killed first,
+#                        not sshd, tmux or your shell
+MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+MEM_TOTAL_KB=${MEM_TOTAL_KB:-0}
+SWAP_TOTAL_KB=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+SWAP_TOTAL_KB=${SWAP_TOTAL_KB:-0}
+mem_gb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }
+SCOPE_RUN=()
+if have systemd-run && [ "$MEM_TOTAL_KB" -gt 0 ]; then
+  # Leave 512 MB (or a quarter of RAM on tiny machines) for everything else.
+  RESERVE_KB=524288
+  [ $((MEM_TOTAL_KB / 4)) -lt "$RESERVE_KB" ] && RESERVE_KB=$((MEM_TOTAL_KB / 4))
+  SCAN_MEM_MAX="$(( (MEM_TOTAL_KB - RESERVE_KB) / 1024 ))M"
+  _base=(systemd-run --user --scope --quiet --collect -p OOMScoreAdjust=500 -p MemoryMax="$SCAN_MEM_MAX")
+  # Older systemd doesn't accept OOMPolicy on a scope. Without it an OOM kill
+  # stops the scan's own scope - the scan ends, but your shell and tmux survive.
+  if "${_base[@]}" -p OOMPolicy=continue true >/dev/null 2>&1; then
+    SCOPE_RUN=("${_base[@]}" -p OOMPolicy=continue); SCOPE_OOM=continue
+  elif "${_base[@]}" true >/dev/null 2>&1; then
+    SCOPE_RUN=("${_base[@]}"); SCOPE_OOM=stop
+  fi
+fi
+if [ "${#SCOPE_RUN[@]}" -gt 0 ]; then
+  err "[*] Memory: $(mem_gb "$MEM_TOTAL_KB") GB RAM. BBOT scans run in their own systemd scope (max $SCAN_MEM_MAX)."
+  if [ "$SCOPE_OOM" = continue ]; then
+    err "    Running out of memory kills only the scan's process (usually nuclei); the scan,"
+    err "    this script, your shell and tmux keep going."
+  else
+    err "    Running out of memory ends the scan, but not this script, your shell or tmux."
+  fi
+else
+  err "[!] Memory: couldn't start BBOT in its own systemd scope (no systemd user session?)."
+  err "    If the scan runs out of memory, systemd may close your SSH session or tmux pane."
+  # Without a scope, at least make the scan the OOM killer's first choice.
+  { echo 500 > /proc/self/oom_score_adj; } 2>/dev/null || true
+fi
+# Run BBOT through the memory-safe scope when we have one.
+run_bbot() { "${SCOPE_RUN[@]}" bbot "$@"; }
+
+# Under 8 GB of RAM: fewer nuclei templates in parallel and smaller nuclei
+# batches (nuclei's memory grows with both), and two screenshot browsers.
+LOW_MEM=0
+if [ "$MEM_TOTAL_KB" -gt 0 ] && [ "$MEM_TOTAL_KB" -lt 8000000 ]; then
+  LOW_MEM=1
+  if [ "${NO_TUNING:-0}" != 1 ]; then
+    ACTIVE_CONFIG+=(modules.nuclei.concurrency=10 modules.nuclei.batch_size=50 modules.gowitness.threads=2)
+  fi
+  err "[*] Under 8 GB of RAM: the active scan runs nuclei and screenshots with less parallelism${NO_TUNING:+ (skipped: --no-config-tuning)}."
+  if [ "$SWAP_TOTAL_KB" -eq 0 ]; then
+    err "    No swap is configured. A swap file gives the scan headroom; to add 4 GB:"
+    err "      sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile"
+  fi
+fi
 
 # --secrets: BBOT's -c only takes inline key=value pairs, but -p takes a preset
 # YAML file, and a preset's "config:" block is merged into BBOT's config. So wrap
@@ -207,7 +277,7 @@ if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
   err "    sslcert connects to the scope IPs on TLS ports to read certificates."
 
   HN_IPS="$PREP/hostnames_ips.txt"
-  bbot -t "$SCOPE" -m sslcert shodan_idb viewdns rapiddns hackertarget        ${SECRETS_PRESET[@]:+-p "${SECRETS_PRESET[@]}"} \
+  run_bbot -t "$SCOPE" -m sslcert shodan_idb viewdns rapiddns hackertarget        ${SECRETS_PRESET[@]:+-p "${SECRETS_PRESET[@]}"} \
        --brief --event-types DNS_NAME IP_ADDRESS -y \
     | sort -u > "$HN_IPS" \
     || die "Seed-prep BBOT scan failed."
@@ -501,7 +571,7 @@ PASSIVE_DIR="$OUT/01_passive"
 # -rf passive keeps BBOT from touching the client. -em viewdns drops noisy reverse WHOIS.
 # -m dehashed searches DeHashed for leaked credentials on the seed domains. It's
 # API-only, isn't in the subdomain-enum preset, and is skipped when no key is set.
-bbot -t "$SCOPE" -s "$SEEDS" \
+run_bbot -t "$SCOPE" -s "$SEEDS" \
      -p subdomain-enum "${SECRETS_PRESET[@]}" -m dehashed -rf passive -em viewdns \
      -c dns.brute_threads="$DNS_QPS" \
      -n "passive_$RUN_ID" -o "$PASSIVE_DIR" -y \
@@ -882,7 +952,7 @@ else
   SCAN_SCOPE_T="$ACTIVE_TARGETS"
 fi
 # shellcheck disable=SC2086
-bbot -t "$SCAN_SCOPE_T" -s "$ACTIVE_TARGETS" \
+run_bbot -t "$SCAN_SCOPE_T" -s "$ACTIVE_TARGETS" \
      -p $ACTIVE_PRESETS "${SECRETS_PRESET[@]}" -m $ACTIVE_MODULES \
      ${ACTIVE_CONFIG:+-c "${ACTIVE_CONFIG[@]}"} \
      --strict-scope \
