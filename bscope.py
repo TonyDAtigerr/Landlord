@@ -1716,9 +1716,11 @@ _GENERIC_KW = [
 ]
 
 
-def generic_writeup(ev):
+def generic_writeup(ev, fallback=True):
     """Return {'description','attack_scenario','remediation'} - a generic,
-    client-agnostic three-section writeup for the finding's vulnerability class."""
+    client-agnostic three-section writeup for the finding's vulnerability class.
+    With fallback=False, return None when no class matches instead of the
+    catch-all text. report.py uses this for the client report."""
     title = (ev.get("title") or ev.get("type") or "Finding").strip()
     wu = GENERIC_WRITEUPS.get(title)
     if wu is None:
@@ -1728,6 +1730,8 @@ def generic_writeup(ev):
                 wu = GENERIC_WRITEUPS.get(key)
                 if wu:
                     break
+    if wu is None and not fallback:
+        return None
     if wu is None:
         name = title
         wu = (

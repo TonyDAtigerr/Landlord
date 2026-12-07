@@ -22,7 +22,7 @@ scope.
 | `recon.sh` | Runs the whole pipeline end to end. |
 | `landlord.py` | Resolves hostnames and sorts each IP into in scope, cloud (Azure/AWS/GCP), out of scope, or unresolved. Writes the client's Excel scope report. |
 | `bscope.py` | Local web dashboard for triaging BBOT findings, with assets, URLs, emails and screenshots. Exports to Markdown, CSV, JSON and Excel. |
-| `report.py` | Turns the findings you triaged in bscope into an HTML or Markdown client report. |
+| `report.py` | Turns the findings you triaged in bscope into an HTML or Markdown client report, with a Description / Attack Scenario / Remediation writeup for common finding types. |
 
 ```
 domains ─▶ 1. DISCOVER ─▶ 2. VERIFY SCOPE ─▶ 3. ACTIVE SCAN ─▶ 4. TRIAGE ─▶ 5. REPORT
@@ -483,6 +483,14 @@ Change that with `--include confirmed,reported`, or use `--all` for every
 status except *new*. `--format md` writes Markdown. The HTML prints straight to
 PDF from a browser.
 
+**Writeups.** Findings of a common type (CORS, open redirect, exposed `.git`,
+subdomain takeover, SSRF and about 15 more) get generic Description, Attack
+Scenario and Remediation sections. They contain no client details, so they
+work on any engagement, but **read them before sending**. Other findings show
+the scanner's description and your notes. `--no-writeups` leaves them out.
+
+report.py reads findings through bscope.py, so keep the two in the same folder.
+
 ---
 
 ## Operating notes
@@ -819,8 +827,9 @@ exploitable, reviewed and reported.
 <summary><b>6. Report (what <code>report.py</code> does)</b></summary>
 
 report.py takes the findings marked confirmed, reviewed or reported, sorts them
-by severity, and writes each one up with its host, URL, description and your
-notes. By hand: filter your triage spreadsheet on those statuses, sort by
+by severity, and writes each one up with its host, URL, description, your notes
+and, for common finding types, a generic Description / Attack Scenario /
+Remediation writeup. By hand: filter your triage spreadsheet on those statuses, sort by
 severity, and write each finding up as Description, Attack Scenario and
 Remediation.
 

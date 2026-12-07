@@ -20,16 +20,19 @@ not_exploitable, reviewed, reported. By default this report includes
 confirmed, reviewed and reported (the ones worth showing a client). Override
 with --include. Pass --all to include everything except "new".
 
-Stdlib only (Python 3.7+), matching bscope. HTML output opens in any browser and
+Each finding of a known class (CORS, open redirect, exposed .git, subdomain
+takeover...) also gets a generic Description / Attack Scenario / Remediation
+writeup from bscope's library. Review the wording
+before sending. --no-writeups leaves them out.
+
+Needs bscope.py in the same folder: findings are parsed by bscope, so they
+match your triage exactly. Stdlib only (Python 3.7+). HTML output opens in any browser and
 prints straight to PDF; Markdown output drops into any docs pipeline.
 """
 import argparse
-import csv
-import hashlib
 import html
 import json
 import os
-import re
 import sys
 from datetime import datetime
 
@@ -44,94 +47,44 @@ STATUS_LABEL = {
     "false_positive": "False positive", "not_exploitable": "Not exploitable",
     "reviewed": "Reviewed", "reported": "Reported",
 }
-FINDING_TYPES = {"VULNERABILITY", "FINDING"}
-TYPE_INTEREST = {
-    "VULNERABILITY": "high", "FINDING": "medium", "STORAGE_BUCKET": "medium",
-    "SECRET": "high", "PASSWORD": "high", "HASHED_PASSWORD": "medium",
-    "OPEN_TCP_PORT": "low", "URL": "info", "TECHNOLOGY": "info",
-    "DNS_NAME": "info", "IP_ADDRESS": "info", "EMAIL_ADDRESS": "low",
-}
 DEFAULT_INCLUDE = ["confirmed", "reviewed", "reported"]
+WRITEUP_SECTIONS = [("description", "Description"), ("attack_scenario", "Attack Scenario"),
+                    ("remediation", "Remediation")]
 
 
 # ------------------------------------------------------------------ parsing
-# These mirror bscope so event IDs line up with its triage file exactly:
-# id = sha1("TYPE|data_str")[:12], where data_str is the description/url/host/blob.
-def _event_id(type_, data_str):
-    return hashlib.sha1(("%s|%s" % (type_, data_str)).encode("utf-8", "replace")).hexdigest()[:12]
+# Events come from bscope.py itself, so finding ids, titles and severities are
+# exactly the ones you triaged. (A separate copy of the parser here drifted once
+# and stopped matching the triage file.) bscope.py must sit next to report.py.
+def _bscope():
+    here = os.path.dirname(os.path.realpath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import bscope
+    except ImportError:
+        sys.exit("error: report.py needs bscope.py in the same folder (%s)." % here)
+    return bscope
 
 
-def _norm(type_, data, module, tags):
-    desc = host = url = ""
-    severity = None
-    if isinstance(data, dict):
-        desc = data.get("description", "") or ""
-        host = data.get("host", "") or ""
-        url = data.get("url", "") or ""
-        severity = (data.get("severity") or "").lower() or None
-        data_str = desc or url or host or json.dumps(data, ensure_ascii=False)
-    else:
-        data_str = str(data)
-
-    if severity not in SEV_RANK:
-        blob = (data_str + " " + " ".join(map(str, tags or []))).lower()
-        severity = next((s for s in ("critical", "high", "medium", "low")
-                         if s in blob), None)
-
-    if severity in SEV_RANK and severity != "unknown":
-        priority = severity
-    else:
-        priority = TYPE_INTEREST.get(type_, "info")
-    # If BBOT gave no severity, fall back to the type-based band so the finding
-    # groups under a real heading (e.g. an exposed .git FINDING -> Medium) rather
-    # than "Unknown".
-    if severity not in SEV_RANK or severity == "unknown":
-        severity = priority
-
-    # recover host/port/url from a bare "host:port" or URL when not in a dict
-    port = ""
-    if not host and data_str:
-        m = re.match(r"^([a-z0-9.\-_]+):(\d{1,5})$", data_str, re.I)
-        if m:
-            host, port = m.group(1), m.group(2)
-        elif data_str.lower().startswith("http"):
-            url = url or data_str
-    if url and not host:
-        m = re.match(r"^https?://([^/:]+)", url, re.I)
-        if m:
-            host = m.group(1)
-
-    target = url or ("%s:%s" % (host, port) if port else host) or data_str[:100]
-    lane = "finding" if (type_ in FINDING_TYPES or SEV_RANK.get(priority, 0) >= 3) else "asset"
-    title = desc.split(". ")[0][:120] if desc else (type_.replace("_", " ").title())
-    return {
-        "id": _event_id(type_, data_str), "type": type_, "module": module or "",
-        "severity": severity or "unknown", "priority": priority, "lane": lane,
-        "title": title, "target": target, "host": host, "url": url, "port": port,
-        "description": desc, "data_str": data_str,
-    }
-
-
-def load_events(path):
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        blob = f.read().strip()
-    ext = os.path.splitext(path)[1].lower()
+def load_events(path, writeups=True):
+    bscope = _bscope()
     events = []
-    if ext in (".csv", ".tsv") or (blob[:1] not in "{[" and "," in blob[:200]):
-        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
-            for row in csv.DictReader(f):
-                type_ = (row.get("Event type") or row.get("type") or "UNKNOWN").strip()
-                data = (row.get("Event data") or row.get("data") or "").strip()
-                module = (row.get("Source Module") or row.get("module") or "").strip()
-                tags = re.split(r"[,\s]+", (row.get("Event Tags") or row.get("tags") or "").strip())
-                events.append(_norm(type_, data, module, [t for t in tags if t]))
-        return events
-    records = json.loads(blob) if blob.startswith("[") else \
-        [json.loads(l) for l in blob.splitlines() if l.strip()]
-    for r in records:
-        if isinstance(r, dict):
-            events.append(_norm(r.get("type", "UNKNOWN"), r.get("data", ""),
-                                r.get("module", ""), r.get("tags", [])))
+    for ev in bscope.load_events(path):
+        sev = ev.get("severity")
+        if sev not in SEV_RANK or sev == "unknown":
+            sev = ev.get("priority") or "info"
+        desc = ev.get("desc") or ""
+        host, url, port = ev.get("host") or "", ev.get("url") or "", ev.get("port") or ""
+        title = (ev.get("fname") or (desc.split(". ")[0][:120] if desc else "")
+                 or ev.get("title") or ev["type"].replace("_", " ").title())
+        events.append({
+            "id": ev["id"], "type": ev["type"], "module": ev.get("module", ""),
+            "severity": sev, "lane": ev.get("lane"), "title": title,
+            "target": url or ("%s:%s" % (host, port) if port else host) or ev.get("data_str", "")[:100],
+            "description": desc,
+            "writeup": bscope.generic_writeup(ev, fallback=False) if writeups else None,
+        })
     return events
 
 
@@ -199,6 +152,9 @@ def render_html(rows, client, assessor):
   .kv b { color: #3a4654; }
   .target { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
             background: #f4f6f8; padding: 1px 6px; border-radius: 4px; word-break: break-all; }
+  .wu h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em;
+           color: #3a4654; margin: 14px 0 4px; }
+  .wu p { margin: 0; font-size: 14px; }
   .notes { background: #fafbfc; border: 1px solid #eef1f4; border-radius: 6px;
            padding: 8px 12px; margin-top: 8px; font-size: 14px; }
   .disclaimer { background: #fbf7e9; border: 1px solid #efe3b8; border-radius: 8px;
@@ -244,10 +200,15 @@ def render_html(rows, client, assessor):
                         esc(STATUS_LABEL.get(r["status"], r["status"]))))
         parts.append('<div class="kv"><b>Affected:</b> <span class="target">%s</span></div>'
                      % esc(r["target"]))
-        if r["description"] and r["description"] != r["title"]:
-            parts.append('<div class="kv"><b>Description:</b> %s</div>' % esc(r["description"]))
         parts.append('<div class="kv"><b>Detected by:</b> %s%s</div>'
                      % (esc(r["type"]), (" / %s" % esc(r["module"])) if r["module"] else ""))
+        if r["description"] and r["description"] != r["title"]:
+            parts.append('<div class="kv"><b>Scanner detail:</b> %s</div>' % esc(r["description"]))
+        if r.get("writeup"):
+            parts.append('<div class="wu">')
+            for key, label in WRITEUP_SECTIONS:
+                parts.append('<h4>%s</h4><p>%s</p>' % (label, esc(r["writeup"][key])))
+            parts.append('</div>')
         if r["notes"]:
             parts.append('<div class="notes"><b>Assessor notes:</b> %s</div>' % esc(r["notes"]))
         parts.append('</div>')
@@ -298,11 +259,17 @@ def render_md(rows, client, assessor):
         out.append("")
         out.append("### %s  _(%s)_" % (r["title"], STATUS_LABEL.get(r["status"], r["status"])))
         out.append("- **Affected:** `%s`" % r["target"])
-        if r["description"] and r["description"] != r["title"]:
-            out.append("- **Description:** %s" % r["description"])
         out.append("- **Detected by:** %s%s" % (r["type"], (" / %s" % r["module"]) if r["module"] else ""))
+        if r["description"] and r["description"] != r["title"]:
+            out.append("- **Scanner detail:** %s" % r["description"])
         if r["notes"]:
             out.append("- **Assessor notes:** %s" % r["notes"])
+        if r.get("writeup"):
+            for key, label in WRITEUP_SECTIONS:
+                out.append("")
+                out.append("**%s**" % label)
+                out.append("")
+                out.append(r["writeup"][key])
     out.append("")
     out.append("---")
     out.append("_Scope & limitations: these findings reflect the external assessment of in-scope "
@@ -324,6 +291,8 @@ def main():
                    "(default: confirmed,reviewed,reported)")
     p.add_argument("--all", action="store_true",
                    help="include every triaged status except 'new'")
+    p.add_argument("--no-writeups", action="store_true",
+                   help="leave out the generic Description / Attack Scenario / Remediation text")
     args = p.parse_args()
 
     if not os.path.isfile(args.infile):
@@ -345,7 +314,7 @@ def main():
     else:
         include = DEFAULT_INCLUDE
 
-    events = load_events(args.infile)
+    events = load_events(args.infile, writeups=not args.no_writeups)
     state = load_state(state_path)
     rows = collect(events, state, include)
 
@@ -359,6 +328,10 @@ def main():
         f.write(text)
 
     print("[+] %d finding(s) written to %s" % (len(rows), out), file=sys.stderr)
+    n_wu = sum(1 for r in rows if r.get("writeup"))
+    if n_wu:
+        print("    %d with a generic writeup. Review the wording before sending." % n_wu,
+              file=sys.stderr)
     if not rows:
         print("    (statuses included: %s)" % ", ".join(include), file=sys.stderr)
     elif args.format == "html":
