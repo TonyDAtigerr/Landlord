@@ -42,6 +42,10 @@
 #   -c "Name"       client name for the landlord report
 #   -a "Name"       assessor/company name for the landlord report
 #   --gcp           also classify Google Cloud ranges in landlord
+#   --trust-seeds   the client authorized the -d domains themselves: actively scan
+#                   each one even if its IPs aren't in the scope file (e.g. a
+#                   site behind a CDN). Exact domains only - discovered subdomains
+#                   still need an in-scope IP. Ignored in passive mode.
 #   --passive-only  passive mode: stop after step 2 (discovery + scope check)
 #   --active-only   active mode: skip discovery/scope-check, actively scan the
 #                   seeds + scope directly (confined by scope + --strict-scope)
@@ -73,7 +77,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 SCOPE="" ; OUT="" ; CLIENT="" ; ASSESSOR="" ; GCP=0
 PASSIVE_ONLY=0 ; ACTIVE_ONLY=0 ; MODE="" ; NO_SERVE=0 ; YES=0 ; DNS_QPS=500 ; BSCOPE_PORT=7373
-DEEP=0 ; SECRETS=""
+DEEP=0 ; SECRETS="" ; TRUST_SEEDS=0
 # Standard active scan: solid coverage without the loudest modules.
 STD_PRESETS="web-heavy nuclei web-screenshots"
 STD_MODULES="portscan fingerprintx baddns"
@@ -128,6 +132,7 @@ while [ $# -gt 0 ]; do
     -c) CLIENT=$2; shift 2 ;;
     -a) ASSESSOR=$2; shift 2 ;;
     --gcp) GCP=1; shift ;;
+    --trust-seeds) TRUST_SEEDS=1; shift ;;
     --passive-only) PASSIVE_ONLY=1; shift ;;
     --active-only) ACTIVE_ONLY=1; shift ;;
     --deep) DEEP=1; shift ;;
@@ -186,6 +191,7 @@ fi
 # STEP 0: Seed prep (no -d given) - scope IPs -> hostnames -> root domains
 # ==================================================================
 if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
+  [ "$TRUST_SEEDS" = 1 ] && die "--trust-seeds needs the client's domains with -d."
   have jq   || die "jq not found (needed for azmap / crt.sh parsing)."
   have curl || die "curl not found (needed for azmap / crt.sh lookups)."
   OUT="${OUT:-.}"
@@ -354,6 +360,10 @@ fi
 # keep the legacy flag in sync for any downstream check
 [ "$MODE" = passive ] && PASSIVE_ONLY=1
 err "[*] Scan mode: $MODE"
+if [ "$TRUST_SEEDS" = 1 ] && [ "$MODE" = passive ]; then
+  err "[*] --trust-seeds has no effect in passive mode (nothing is actively scanned)."
+  TRUST_SEEDS=0
+fi
 
 OUT="${OUT:-.}"
 mkdir -p "$OUT" || die "Could not create output dir: $OUT"
@@ -540,6 +550,39 @@ PY
 INSCOPE_COUNT=$(awk 'NF' "$INSCOPE_HOSTS" | wc -l | tr -d ' ')
 err "[+] $INSCOPE_COUNT hostname(s) confirmed in scope -> $INSCOPE_HOSTS"
 
+# --trust-seeds: the -d domains the client authorized but whose IPs are NOT in
+# the scope file. They are added to the active targets as exact hostnames only
+# (BBOT --strict-scope keeps their subdomains out). Tab-separated:
+#   domain <tab> where it resolves (ip classification, ...)
+TRUSTED_EXTRA=""
+TRUSTED_COUNT=0
+if [ "$TRUST_SEEDS" = 1 ]; then
+  TRUSTED_EXTRA="$OUT/trusted_seeds_outside_scope.txt"
+  python3 - "$LAND_JSON" "$SEEDS" > "$TRUSTED_EXTRA" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+labels = {"azure": "Azure", "azure-gov": "Azure Gov", "aws": "AWS", "gcp": "Google Cloud",
+          "out": "out of scope", "unresolved": "did not resolve"}
+by_host = {}
+for r in data.get("results", []):
+    by_host.setdefault(r.get("host", ""), []).append(r)
+for seed in (l.strip() for l in open(sys.argv[2])):
+    if not seed:
+        continue
+    rs = by_host.get(seed, [])
+    if any(r.get("category") == "scope" for r in rs):
+        continue   # already an in-scope target
+    where = []
+    for r in rs:
+        lbl = labels.get(r.get("category"), r.get("category") or "?")
+        m = (r.get("match") or "").split("/")[0]
+        where.append(("%s %s" % (r.get("ip") or "", lbl)).strip() + (" (%s)" % m if m and r.get("category") != "out" else ""))
+    print("%s\t%s" % (seed, ", ".join(where) or "not checked (BBOT did not report it)"))
+PY
+  TRUSTED_COUNT=$(awk 'NF' "$TRUSTED_EXTRA" | wc -l | tr -d ' ')
+  err "[+] --trust-seeds: $TRUSTED_COUNT seed domain(s) outside the scope IPs will be scanned -> $TRUSTED_EXTRA"
+fi
+
 # Out-of-scope but client-related: hosts whose IPs are NOT in scope (out of
 # scope, or in a cloud provider's ranges). This is the list to hand the client
 # so they can confirm ownership and authorize (or exclude) each one. Written as
@@ -567,9 +610,13 @@ fi
 NOHOST_COUNT=$(awk 'NF' "$NOHOST_IPS" | wc -l | tr -d ' ')
 err "[+] In-scope IPs with no hostname (scanned anyway): $NOHOST_COUNT -> $NOHOST_IPS"
 
-OOS_COUNT=$(python3 - "$LAND_JSON" "$OOS_XLSX" "$OOS_IPS" "$CLIENT" <<'PY'
+OOS_COUNT=$(python3 - "$LAND_JSON" "$OOS_XLSX" "$OOS_IPS" "$CLIENT" "$TRUSTED_EXTRA" <<'PY'
 import json, sys
 land_json, xlsx_path, ips_path, client = sys.argv[1], sys.argv[2], sys.argv[3], (sys.argv[4] if len(sys.argv) > 4 else "")
+# Domains the client already authorized (--trust-seeds) aren't asked about again.
+trusted = set()
+if len(sys.argv) > 5 and sys.argv[5]:
+    trusted = {l.split("\t", 1)[0].strip() for l in open(sys.argv[5]) if l.strip()}
 data = json.load(open(land_json))
 labels = {"azure": "Azure (Public)", "azure-gov": "Azure (Government)",
           "aws": "AWS", "gcp": "Google Cloud", "out": "Out of scope"}
@@ -578,7 +625,7 @@ colors = {"Azure (Public)": "0078D4", "Azure (Government)": "004578",
 rows = {}
 for r in data.get("results", []):
     cat = r.get("category")
-    if cat in labels:
+    if cat in labels and r["host"] not in trusted:
         rows.setdefault((r["host"], r["ip"]), (labels[cat], r.get("match", "")))
 rows = sorted((h, ip, lbl, m) for (h, ip), (lbl, m) in rows.items())
 
@@ -679,7 +726,9 @@ else
   # bare in-scope IPs no hostname pointed at (so nothing on those IPs is missed).
   # This same list - one entry per host, hostname when there is one else the bare
   # IP, no overlap - is exactly what to feed Nessus/nmap.
-  cat "$INSCOPE_HOSTS" "$NOHOST_IPS" | awk 'NF && !seen[$0]++' > "$ACTIVE_TARGETS"
+  # --trust-seeds adds the client-authorized seed domains outside the scope IPs.
+  { cat "$INSCOPE_HOSTS" "$NOHOST_IPS"; [ -z "$TRUSTED_EXTRA" ] || cut -f1 "$TRUSTED_EXTRA"; } \
+    | awk 'NF && !seen[$0]++' > "$ACTIVE_TARGETS"
 fi
 ACTIVE_COUNT=$(wc -l < "$ACTIVE_TARGETS" | tr -d ' ')
 
@@ -709,7 +758,8 @@ err "    Targets: $ACTIVE_COUNT in-scope target(s) ONLY"
 if [ "$MODE" = active ]; then
   err "             (seeds + enumerable in-scope IPs; confined by scope + --strict-scope)"
 else
-  err "             ($INSCOPE_COUNT hostname(s) + $NOHOST_COUNT bare IP(s) with no hostname)"
+  _trusted=""; [ "${TRUSTED_COUNT:-0}" -gt 0 ] && _trusted=" + $TRUSTED_COUNT trusted seed domain(s)"
+  err "             ($INSCOPE_COUNT hostname(s) + $NOHOST_COUNT bare IP(s) with no hostname$_trusted)"
 fi
 err ""
 err "[!] This step sends traffic directly to the targets (port scans, web"
@@ -721,6 +771,19 @@ if [ "$MODE" = active ]; then
 else
   err "    Only in-scope targets are included: hostnames landlord confirmed, plus"
   err "    in-scope IPs that no hostname points at (so services on bare IPs aren't missed)."
+fi
+if [ "$TRUST_SEEDS" = 1 ] && [ "$MODE" = active ]; then
+  err "[!] --trust-seeds: your -d domains are added to BBOT's scope as exact hostnames,"
+  err "    even where their IPs are outside the scope file."
+elif [ "${TRUSTED_COUNT:-0}" -gt 0 ]; then
+  err ""
+  err "[!] --trust-seeds: these $TRUSTED_COUNT seed domain(s) are NOT on your scope IPs but"
+  err "    will be scanned because the client authorized them. If one is hosted by a"
+  err "    CDN or cloud provider, the scan also sends traffic to that provider:"
+  while IFS=$'\t' read -r _d _w; do
+    [ -n "$_d" ] && err "      $_d  ->  $_w"
+  done < "$TRUSTED_EXTRA"
+  err "    Remove any line from $ACTIVE_TARGETS now to skip it."
 fi
 
 if [ "$YES" != 1 ]; then
@@ -745,7 +808,17 @@ ACTIVE_DIR="$OUT/03_active"
 # host - and seed from the target list. --strict-scope then confines every module
 # to the scope. In both/passive-derived mode, targets are the confirmed in-scope
 # hosts themselves.
-if [ "$MODE" = active ]; then SCAN_SCOPE_T="$SCOPE"; else SCAN_SCOPE_T="$ACTIVE_TARGETS"; fi
+# With --trust-seeds in active-only mode, the seed domains join the scope file
+# as targets, so --strict-scope lets them through even off the scope IPs.
+if [ "$MODE" = active ]; then
+  SCAN_SCOPE_T="$SCOPE"
+  if [ "$TRUST_SEEDS" = 1 ]; then
+    SCAN_SCOPE_T="$OUT/active_scope.txt"
+    { cat "$SCOPE"; echo; cat "$SEEDS"; } | awk 'NF' > "$SCAN_SCOPE_T"
+  fi
+else
+  SCAN_SCOPE_T="$ACTIVE_TARGETS"
+fi
 # shellcheck disable=SC2086
 bbot -t "$SCAN_SCOPE_T" -s "$ACTIVE_TARGETS" \
      -p $ACTIVE_PRESETS "${SECRETS_PRESET[@]}" -m $ACTIVE_MODULES \
@@ -795,7 +868,10 @@ err "[+] Active scan surfaced findings/vulnerabilities: ${VULN_COUNT:-0}"
 SHOTS_ARG=()
 [ -n "$SHOTS_DIR" ] && { SHOTS_ARG=(--shots "$SHOTS_DIR"); err "[+] Screenshots: $SHOTS_DIR"; }
 
-log_run "$ACTIVE_COUNT target(s), ${VULN_COUNT:-0} finding(s)"
+TRUST_NOTE=""
+[ "$TRUST_SEEDS" = 1 ] && [ "$MODE" = active ] && TRUST_NOTE=", trusted seeds: all $SEED_COUNT"
+[ "$TRUST_SEEDS" = 1 ] && [ "$MODE" != active ] && TRUST_NOTE=", trusted seeds: $TRUSTED_COUNT outside scope IPs"
+log_run "$ACTIVE_COUNT target(s), ${VULN_COUNT:-0} finding(s)$TRUST_NOTE"
 
 err ""
 err "==================================================================="
@@ -805,6 +881,7 @@ if [ "$MODE" != active ]; then
   err "     Scope report (Excel)      : $LAND_XLSX"
   err "     Out-of-scope / cloud hosts: $OOS_XLSX"
   err "     Out-of-scope IPs only     : $OOS_IPS"
+  [ "${TRUSTED_COUNT:-0}" -gt 0 ] && err "     Trusted seeds scanned     : $TRUSTED_EXTRA (client-authorized, off the scope IPs)"
 fi
 err "   FOR YOUR SCANNERS (Nessus, nmap...):"
 err "     Targets, 1 per host (Nessus): $ACTIVE_TARGETS"

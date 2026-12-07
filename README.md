@@ -64,6 +64,9 @@ discovered hostname, and checks each IP in this order. The first match wins:
   from Microsoft, Amazon and Google and looks up hostnames through your normal
   DNS resolver. The files are cached for 7 days in `~/.cache/landlord/`.
   `landlord.py --refresh` downloads fresh copies.
+- **Your domains aren't in scope just because you listed them.** `-d` only
+  tells BBOT where to start looking. A seed domain is scanned only if it
+  resolves to an IP in your scope file, unless you pass `--trust-seeds`.
 - **When it runs:** in passive-only and passive + active mode, between
   discovery and the active scan. **`--active-only` skips it**, so cloud ranges
   aren't checked and only BBOT's `--strict-scope` against your scope file
@@ -329,6 +332,7 @@ belong to separate businesses under separate contracts, so ask when in doubt.
 | `--no-config-tuning` | | Turn off the default scan tuning (WAF avoidance, bounded spider, etc.). |
 | `--dns-qps` | N | DNS brute-force queries/sec (default 500). |
 | `--gcp` | | Also check Google Cloud ranges (Azure and AWS are always checked). |
+| `--trust-seeds` | | The client authorized the `-d` domains themselves. Scan each one even if its IPs aren't in the scope file. See [Client-supplied domains](#client-supplied-domains). |
 | `--secrets` | FILE | API keys for this run only, layered over `~/.config/bbot/secrets.yml`. |
 | `--no-serve` | | Don't open bscope at the end. Prints the command to open it later. |
 | `--bscope-port` | N | bscope port (default 7373). |
@@ -351,6 +355,35 @@ For a lighter pass, or any custom mix, replace the presets and modules:
   --active-preset "web nuclei-budget web-screenshots" --active-modules "portscan"
 ```
 
+### Client-supplied domains
+
+When the client hands you a list of domains that are in scope, a domain can
+still resolve outside your scope IPs, for example a site behind Cloudflare or
+Azure Front Door. By default it isn't scanned and goes to the out-of-scope
+sheet instead. Pass `--trust-seeds` to scan it anyway:
+
+```bash
+./recon.sh -s scope_ips.txt -d domains.txt --trust-seeds -c "Client Name" -a "Your Company"
+```
+
+- **Exact domains only.** `client.com` is scanned, but a discovered
+  `dev.client.com` outside your scope IPs still isn't. It stays on the
+  out-of-scope sheet for the client to confirm.
+- **You see them before anything is sent.** At the active-scan prompt, the
+  script lists each trusted domain outside your scope IPs and where it points.
+  If it's hosted by a CDN or cloud provider, the scan sends traffic to that
+  provider's servers. Delete a line from `active_targets.txt` before answering
+  `y` to skip it.
+- **It's recorded.** The domains are in `trusted_seeds_outside_scope.txt`
+  rather than on the out-of-scope sheet, and `runs.txt` notes the run used
+  trusted seeds. `scope_report.xlsx` still shows landlord's raw
+  classification.
+- With `--active-only`, the seed domains are added to BBOT's scope next to the
+  scope file. In passive-only mode the flag does nothing.
+
+Only use it when the client gave you the domain list. Never use it on a
+`domains.txt` built by seed prep.
+
 ---
 
 ## Output files
@@ -363,6 +396,9 @@ can paste them straight into the next command.
 - `out_of_scope_for_client.xlsx`: hosts outside scope or in cloud ranges, with
   "Yours?" and "OK to test?" columns for the client to fill in.
 - `out_of_scope_ips.txt`: just the out-of-scope IPs.
+- `trusted_seeds_outside_scope.txt` (with `--trust-seeds`): the client's
+  domains that were scanned although their IPs aren't in the scope file, and
+  where each one points.
 
 **For your scanners (Nessus, nmap...)**
 - `active_targets.txt`: one entry per in-scope host. The hostname when it has
@@ -789,6 +825,9 @@ jq -r 'select(.type=="OPEN_TCP_PORT") | .data' 03_active/active/output.json | so
 - `--active-only` skips steps 1 to 3. The targets are `seeds.txt` plus
   `scope_all_ips.txt`, and `-t` is the scope file itself, so `--strict-scope`
   holds the scan to your authorized ranges.
+- `--trust-seeds` appends the seed domains outside your scope IPs to
+  `active_targets.txt`. With `--active-only`, `-t` becomes the scope file plus
+  `seeds.txt` (`active_scope.txt`).
 
 </details>
 
