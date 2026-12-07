@@ -114,7 +114,6 @@ chmod 600 ~/.config/bbot/secrets.yml
 | GitHub | <https://github.com/settings/tokens> | Classic token with **no** scopes. One token covers `github_codesearch`, `github_usersearch` and `github_org`. |
 | GitLab | <https://gitlab.com/-/user_settings/personal_access_tokens> | Personal access token with `read_api` |
 | SecurityTrails | <https://securitytrails.com/> | Free tier |
-| Censys | <https://search.censys.io/> | Free tier |
 | LeakIX | <https://leakix.net/> | Free key |
 | BeVigil | <https://bevigil.com/osint-api> | Free tier |
 | FullHunt | <https://fullhunt.io/> | Free tier |
@@ -128,6 +127,14 @@ chmod 600 ~/.config/bbot/secrets.yml
 **Not issuing keys** (as of October 2026), so skip them:
 **BufferOverrun** (its signup hits a provider key limit) and **SubdomainRadar**
 (paused during an ownership change).
+
+**Censys isn't in the free template.** BBOT 3.x's `censys_dns` and `censys_ip`
+modules only accept the legacy Censys Search API ID and secret
+(`API_ID:API_SECRET`). New Censys accounts get a Censys Platform *Personal
+Access Token* instead, which BBOT can't use: the modules fail at startup. If
+your account still shows an API ID and secret at
+<https://search.censys.io/account/api>, add them using the Censys entries in
+[`full_secrets.example.yml`](full_secrets.example.yml). Otherwise skip Censys.
 
 - **Paid keys?** [`full_secrets.example.yml`](full_secrets.example.yml) lists
   every secret option BBOT 3.x supports. Delete every entry you don't have a
