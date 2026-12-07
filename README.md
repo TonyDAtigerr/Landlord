@@ -76,14 +76,17 @@ discovered hostname, and checks each IP in this order. The first match wins:
 You need **BBOT 3.x**, **Python 3.7+** and **jq**.
 
 ```bash
-pipx install bbot
 git clone https://github.com/TonyDAtigerr/Landlord.git
 cd Landlord
 python3 -m venv .venv               # virtual environment for landlord's dependencies
 source .venv/bin/activate
 pip install -r requirements.txt     # netaddr, requests, openpyxl (for landlord.py)
 chmod +x recon.sh landlord.py bscope.py report.py
+pipx install bbot                   # BBOT gets its own isolated env; works with the venv active or not
 ```
+
+You only install BBOT once. pipx puts `bbot` on your `PATH` outside the venv,
+so you don't need to reinstall it after activating `.venv`.
 
 **Activate the venv (`source .venv/bin/activate`) in each new shell** before
 running `recon.sh` or `landlord.py`, so they find landlord's dependencies.
