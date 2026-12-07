@@ -199,7 +199,38 @@ SCOPE_STATUS_COLORS = {
     "No": "C62828",              # red
     "Review (cloud)": "F9A825",  # amber
     "Unresolved": "757575",      # grey
+    "Partly in scope": "6A1B9A", # purple
 }
+
+
+def mark_split(results):
+    """Flag hosts with some IPs in scope and some not ("split" hosts).
+
+    Each result is one (host, ip) pair, so a host with two IPs is checked twice
+    and can land in two classifications. Sets r["split"] on every row and
+    returns {host: {"scope": [ips], "other": [rows]}} for the split hosts.
+    """
+    by_host = {}
+    for r in results:
+        by_host.setdefault(r["host"], []).append(r)
+    split = {}
+    for host, rows in by_host.items():
+        ins = [r["ip"] for r in rows if r["category"] == "scope"]
+        other = [r for r in rows if r["category"] != "scope"]
+        if ins and other:
+            split[host] = {"scope": ins, "other": other}
+    for r in results:
+        r["split"] = r["host"] in split
+    return split
+
+
+def split_note(r, split):
+    """Notes-column text for one row of a split host."""
+    info = split[r["host"]]
+    if r["category"] == "scope":
+        return "Also resolves to IP(s) outside scope: %s" % ", ".join(o["ip"] for o in info["other"])
+    return ("Additional IP for a host that is in scope via %s. Confirm this IP "
+            "is yours before it is tested." % ", ".join(info["scope"]))
 
 
 def export_xlsx(path, results, unresolved, client=None, assessor=None):
@@ -244,13 +275,22 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
     ws.title = "Hosts"
     cols = ["Hostname", "IP Address", "IP Version", "Classification", "In Scope", "Provider / Service", "Notes"]
     header(ws, 1, cols)
-    rows = sorted(results, key=lambda r: (cats.index(r["category"]), r["host"], r["ip"]))
+    split = mark_split(results)
+    # A split host's rows sit together, right after the fully in-scope hosts, so
+    # its in-scope and out-of-scope IPs read as one host rather than a contradiction.
+    def sort_key(r):
+        group = 1 if r["host"] in split else (0 if r["category"] == "scope" else 1 + cats.index(r["category"]))
+        return (group, r["host"], cats.index(r["category"]), r["ip"])
+    rows = sorted(results, key=sort_key)
     r_i = 2
     for r in rows:
         st = SCOPE_STATUS.get(r["category"], "Review (cloud)")
+        note = ""
+        if r["host"] in split:
+            st, note = "Partly in scope", split_note(r, split)
         vals = [r["host"], r["ip"], "IPv6" if ":" in r["ip"] else "IPv4",
                 CATEGORY_LABELS[r["category"]], st,
-                r["match"] if r["category"] != "scope" else "", ""]
+                r["match"] if r["category"] != "scope" else "", note]
         for c_i, v in enumerate(vals, 1):
             cell = ws.cell(row=r_i, column=c_i, value=v)
             cell.font, cell.border = body, box
@@ -363,7 +403,8 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
     notes = [
         ("How to read this workbook", bold),
         ("Summary: counts per classification with charts. Counts are formulas over the Hosts tab.", body),
-        ("Hosts: every hostname with each resolved IP address and its classification.", body),
+        ("Hosts: every hostname with each resolved IP address and its classification. "
+         "A hostname with several IPs has one row per IP, and each IP is classified on its own.", body),
         ("Cloud Services: hosts grouped by the cloud provider service their IP belongs to.", body),
         ("", body),
         ("Classifications", bold),
@@ -377,7 +418,12 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
         ("Yes: the host is within the agreed scope. No: out of scope. "
          "Review (cloud): the IP is in a cloud provider's ranges and not in the agreed IP "
          "scope - confirm asset ownership and obtain the provider's testing authorisation "
-         "before any active testing. Unresolved: no DNS record at collection time.", body),
+         "before any active testing. Unresolved: no DNS record at collection time. "
+         "Partly in scope: the hostname has at least one IP in the agreed scope and at "
+         "least one outside it (often an IPv6 address, a CDN, or a second site). Its rows "
+         "are kept together; the Classification column still applies to each IP, and the "
+         "Notes column names the other addresses. Confirm the out-of-scope IPs before "
+         "they are tested.", body),
         ("", body),
         ("Sources", bold),
         ("Azure ranges: %s" % AZURE_PAGES["public"][0], body),
@@ -455,6 +501,7 @@ def main():
                     row["category"], row["match"] = idx.name, label
                     break  # first index wins: explicit scope beats cloud ranges
             results.append(row)
+    split = mark_split(results)
 
     # Output -----------------------------------------------------------------
     if not args.quiet:
@@ -474,6 +521,13 @@ def main():
             for r in rows:
                 print("%-45s %-40s %s" % (r["host"], r["ip"], r["match"]))
             print()
+        print("PARTLY IN SCOPE (some IPs in scope, some not)  [%d]" % len(split))
+        print("*" * 60)
+        for h in sorted(split):
+            print("%-45s in scope: %s" % (h, ", ".join(split[h]["scope"])))
+            for o in split[h]["other"]:
+                print("%-45s   other: %s  %s %s" % ("", o["ip"], o["category"], o["match"]))
+        print()
         print("DID NOT RESOLVE  [%d]" % len(unresolved))
         print("*" * 60)
         for h in unresolved:
@@ -483,7 +537,7 @@ def main():
         Path(args.json).write_text(json.dumps({"results": results, "unresolved": unresolved}, indent=2))
     if args.csv:
         with open(args.csv, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["host", "ip", "category", "match"])
+            w = csv.DictWriter(f, fieldnames=["host", "ip", "category", "match", "split"])
             w.writeheader()
             w.writerows(results)
             for h in unresolved:

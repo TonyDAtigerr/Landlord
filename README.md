@@ -64,6 +64,9 @@ discovered hostname, and checks each IP in this order. The first match wins:
   from Microsoft, Amazon and Google and looks up hostnames through your normal
   DNS resolver. The files are cached for 7 days in `~/.cache/landlord/`.
   `landlord.py --refresh` downloads fresh copies.
+- **Each IP is checked on its own.** The report has one row per hostname and
+  IP, so a hostname with two IPs appears twice and the two rows can land in
+  different classifications. See [Partly in-scope hosts](#partly-in-scope-hosts).
 - **Your domains aren't in scope just because you listed them.** `-d` only
   tells BBOT where to start looking. A seed domain is scanned only if it
   resolves to an IP in your scope file, unless you pass `--trust-seeds`.
@@ -71,6 +74,45 @@ discovered hostname, and checks each IP in this order. The first match wins:
   discovery and the active scan. **`--active-only` skips it**, so cloud ranges
   aren't checked and only BBOT's `--strict-scope` against your scope file
   limits the scan.
+
+### Partly in-scope hosts
+
+A hostname can resolve to one IP in your scope file and another outside it,
+for example:
+
+| Hostname | IP | Classification |
+| --- | --- | --- |
+| portal.client.com | 10.0.0.5 | In agreed scope |
+| portal.client.com | 2606:4700::1 | Out of scope |
+
+The hostname isn't both in and out of scope. Each row is about one IP. Common
+reasons are an IPv6 address the client didn't list, a CDN or cloud front door,
+or a second site. Agreeing that the domain is in scope covers the domain, but
+not automatically every IP it points at. Some of those IPs may belong to
+someone else, such as a CDN shared with other customers.
+
+How the tool handles them:
+
+- **Reports.** `scope_report.xlsx` keeps the host's rows together, marks them
+  **Partly in scope**, and names the other IPs in the Notes column. On
+  `out_of_scope_for_client.xlsx` the extra IP is marked "Partly in scope", so
+  the client knows it's another address for a host you're already testing.
+- **The scan.** The hostname is still scanned, because its in-scope IP shows
+  it's the client's. But BBOT connects by name, so web requests and the port
+  scan can reach the other IPs too. At the `Proceed?` prompt the tool lists
+  every partly in-scope host and its other IPs. They're also saved in
+  `split_hosts.txt`.
+
+What to do:
+
+1. Ask the client about the extra IPs. The Note column on
+   `out_of_scope_for_client.xlsx` asks them directly.
+2. If they confirm an IP (usual for IPv6 or a second data center), add it to
+   `scope_ips.txt` and run the tool again. The host is then fully in scope.
+3. If it's a CDN or cloud address, test the website through the hostname,
+   within the provider's testing policy, and don't port-scan that IP.
+4. Until then, to stay on your scope IPs only, delete the hostname from
+   `active_targets.txt` at the prompt. Its in-scope IP is still scanned.
 
 ---
 
@@ -396,6 +438,8 @@ can paste them straight into the next command.
 - `out_of_scope_for_client.xlsx`: hosts outside scope or in cloud ranges, with
   "Yours?" and "OK to test?" columns for the client to fill in.
 - `out_of_scope_ips.txt`: just the out-of-scope IPs.
+- `split_hosts.txt`: in-scope hostnames that also resolve to IPs outside
+  scope, with both sets of IPs. See [Partly in-scope hosts](#partly-in-scope-hosts).
 - `trusted_seeds_outside_scope.txt` (with `--trust-seeds`): the client's
   domains that were scanned although their IPs aren't in the scope file, and
   where each one points.

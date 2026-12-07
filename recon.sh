@@ -550,6 +550,31 @@ PY
 INSCOPE_COUNT=$(awk 'NF' "$INSCOPE_HOSTS" | wc -l | tr -d ' ')
 err "[+] $INSCOPE_COUNT hostname(s) confirmed in scope -> $INSCOPE_HOSTS"
 
+# Split hosts: an in-scope hostname that ALSO resolves to IPs outside the scope
+# file (often IPv6, a CDN, or a second site). The hostname is scanned, so traffic
+# can reach those other IPs. Tab-separated:
+#   host <tab> in-scope IPs <tab> other IPs (classification)
+SPLIT_HOSTS="$OUT/split_hosts.txt"
+python3 - "$LAND_JSON" > "$SPLIT_HOSTS" <<'PY'
+import json, sys
+labels = {"azure": "Azure", "azure-gov": "Azure Gov", "aws": "AWS", "gcp": "Google Cloud",
+          "out": "out of scope"}
+by_host = {}
+for r in json.load(open(sys.argv[1])).get("results", []):
+    by_host.setdefault(r["host"], []).append(r)
+for host in sorted(by_host):
+    rows = by_host[host]
+    ins = [r["ip"] for r in rows if r.get("category") == "scope"]
+    other = [r for r in rows if r.get("category") != "scope"]
+    if ins and other:
+        def desc(r):
+            m = (r.get("match") or "").split("/")[0]
+            return "%s %s%s" % (r["ip"], labels.get(r["category"], r["category"]), " (%s)" % m if m else "")
+        print("%s\t%s\t%s" % (host, ", ".join(ins), ", ".join(desc(r) for r in other)))
+PY
+SPLIT_COUNT=$(awk 'NF' "$SPLIT_HOSTS" | wc -l | tr -d ' ')
+[ "$SPLIT_COUNT" -gt 0 ] && err "[!] $SPLIT_COUNT in-scope hostname(s) also resolve to out-of-scope IPs -> $SPLIT_HOSTS"
+
 # --trust-seeds: the -d domains the client authorized but whose IPs are NOT in
 # the scope file. They are added to the active targets as exact hostnames only
 # (BBOT --strict-scope keeps their subdomains out). Tab-separated:
@@ -622,16 +647,27 @@ labels = {"azure": "Azure (Public)", "azure-gov": "Azure (Government)",
           "aws": "AWS", "gcp": "Google Cloud", "out": "Out of scope"}
 colors = {"Azure (Public)": "0078D4", "Azure (Government)": "004578",
           "AWS": "FF9900", "Google Cloud": "DB4437", "Out of scope": "C62828"}
+# In-scope IPs per host: a host listed here that also has an in-scope IP is a
+# "split" host - this row is an extra address for a host that is being tested.
+in_ips = {}
+for r in data.get("results", []):
+    if r.get("category") == "scope":
+        in_ips.setdefault(r["host"], []).append(r["ip"])
 rows = {}
 for r in data.get("results", []):
     cat = r.get("category")
     if cat in labels and r["host"] not in trusted:
         rows.setdefault((r["host"], r["ip"]), (labels[cat], r.get("match", "")))
-rows = sorted((h, ip, lbl, m) for (h, ip), (lbl, m) in rows.items())
+def note(h):
+    if h not in in_ips:
+        return ""
+    return ("Partly in scope: this host is being tested through in-scope IP %s. "
+            "Is this extra address yours too?" % ", ".join(sorted(in_ips[h])))
+rows = sorted((h, ip, lbl, m, note(h)) for (h, ip), (lbl, m) in rows.items())
 
 # bare out-of-scope IP list (easy to paste into a ticket)
 with open(ips_path, "w") as f:
-    f.write("\n".join(sorted({ip for _, ip, lbl, _ in rows if lbl == "Out of scope"})) + "\n")
+    f.write("\n".join(sorted({ip for _, ip, lbl, _, _ in rows if lbl == "Out of scope"})) + "\n")
 
 try:
     from openpyxl import Workbook
@@ -642,9 +678,9 @@ except ImportError:
     # openpyxl missing: fall back to a .tsv next to where the xlsx would go
     tsv = xlsx_path[:-5] + ".tsv"
     with open(tsv, "w") as f:
-        f.write("hostname\tip_address\tclassification\tprovider_or_service\n")
-        for h, ip, lbl, m in rows:
-            f.write(f"{h}\t{ip}\t{lbl}\t{m}\n")
+        f.write("hostname\tip_address\tclassification\tprovider_or_service\tnote\n")
+        for h, ip, lbl, m, n in rows:
+            f.write(f"{h}\t{ip}\t{lbl}\t{m}\t{n}\n")
     print(len(rows)); sys.exit(0)
 
 FONT = "Arial"
@@ -663,19 +699,21 @@ ws["A1"] = (("%s - " % client) if client else "") + "Assets Outside the Agreed S
 ws["A1"].font = title
 ws["A2"] = ("These hostnames point at your organization but resolve to IP addresses that are "
             "NOT in the agreed testing scope - they are hosted in a cloud provider or elsewhere. "
-            "They have NOT been tested. Please confirm which are yours and whether we may test them.")
+            "They have NOT been tested. Please confirm which are yours and whether we may test them. "
+            "Rows marked 'Partly in scope' are an extra address for a hostname that also has an "
+            "address inside the scope.")
 ws["A2"].font = body; ws["A2"].alignment = wrap
-ws.merge_cells("A2:F2"); ws.row_dimensions[2].height = 45
+ws.merge_cells("A2:G2"); ws.row_dimensions[2].height = 60
 
 headers = ["Hostname", "IP Address", "Classification", "Provider / Service",
-           "Yours? (Yes/No)", "OK to test? (Yes/No)"]
+           "Yours? (Yes/No)", "OK to test? (Yes/No)", "Note"]
 hrow = 4
 for i, h in enumerate(headers, 1):
     c = ws.cell(row=hrow, column=i, value=h)
     c.font, c.fill, c.border = hdr_font, hdr_fill, box
     c.alignment = Alignment(horizontal="center", wrap_text=True)
-for ri, (host, ip, lbl, match) in enumerate(rows, hrow + 1):
-    for ci, v in enumerate([host, ip, lbl, match, "", ""], 1):
+for ri, (host, ip, lbl, match, nt) in enumerate(rows, hrow + 1):
+    for ci, v in enumerate([host, ip, lbl, match, "", "", nt], 1):
         c = ws.cell(row=ri, column=ci, value=v)
         c.font, c.border, c.alignment = body, box, wrap
     cc = ws.cell(row=ri, column=3)
@@ -685,11 +723,11 @@ for ri, (host, ip, lbl, match) in enumerate(rows, hrow + 1):
     ws.cell(row=ri, column=6).fill = input_fill
 last = hrow + len(rows)
 if rows:
-    t = Table(displayName="OutOfScope", ref="A%d:F%d" % (hrow, last))
+    t = Table(displayName="OutOfScope", ref="A%d:G%d" % (hrow, last))
     t.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=True)
     ws.add_table(t)
 ws.freeze_panes = "A%d" % (hrow + 1)
-for i, w in enumerate([42, 18, 20, 32, 16, 20], 1):
+for i, w in enumerate([42, 18, 20, 32, 16, 20, 50], 1):
     ws.column_dimensions[get_column_letter(i)].width = w
 wb.save(xlsx_path)
 print(len(rows))
@@ -771,6 +809,17 @@ if [ "$MODE" = active ]; then
 else
   err "    Only in-scope targets are included: hostnames landlord confirmed, plus"
   err "    in-scope IPs that no hostname points at (so services on bare IPs aren't missed)."
+fi
+if [ "${SPLIT_COUNT:-0}" -gt 0 ]; then
+  err ""
+  err "[!] $SPLIT_COUNT in-scope hostname(s) ALSO resolve to IPs outside your scope file."
+  err "    They are scanned by name, so web requests and the port scan can reach"
+  err "    those other IPs too:"
+  while IFS=$'\t' read -r _h _in _other; do
+    [ -n "$_h" ] && err "      $_h  in scope: $_in  |  also: $_other"
+  done < "$SPLIT_HOSTS"
+  err "    If the client confirms those IPs, add them to $SCOPE. Otherwise remove the"
+  err "    hostname from $ACTIVE_TARGETS now to skip it (its in-scope IP is still scanned)."
 fi
 if [ "$TRUST_SEEDS" = 1 ] && [ "$MODE" = active ]; then
   err "[!] --trust-seeds: your -d domains are added to BBOT's scope as exact hostnames,"
@@ -882,6 +931,7 @@ if [ "$MODE" != active ]; then
   err "     Out-of-scope / cloud hosts: $OOS_XLSX"
   err "     Out-of-scope IPs only     : $OOS_IPS"
   [ "${TRUSTED_COUNT:-0}" -gt 0 ] && err "     Trusted seeds scanned     : $TRUSTED_EXTRA (client-authorized, off the scope IPs)"
+  [ "${SPLIT_COUNT:-0}" -gt 0 ]   && err "     Partly in-scope hosts     : $SPLIT_HOSTS (also resolve outside scope)"
 fi
 err "   FOR YOUR SCANNERS (Nessus, nmap...):"
 err "     Targets, 1 per host (Nessus): $ACTIVE_TARGETS"
