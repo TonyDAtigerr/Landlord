@@ -60,13 +60,10 @@
 #                   (default: "portscan fingerprintx baddns")
 #   --no-config-tuning  don't apply the quieter/faster active-scan config
 #                   (recursive-mutation off, WAF avoidance, bounded spider, and
-#                   the low-memory settings below)
-#
-# Memory: on a machine with under 8 GB of RAM the active scan runs nuclei and
-# the screenshot browsers with less parallelism. Every BBOT scan also runs in
-# its own systemd scope (when available) capped below the machine's RAM, so if
-# it runs out of memory only the scan's own process (usually nuclei) is killed -
-# never this script, your shell, your SSH session or tmux.
+#                   the small-machine settings below)
+#   --light         faster, lighter active scan: skip nuclei's info-severity
+#                   templates (about a third of them). Fewer informational findings.
+#   --no-tmux       don't start inside tmux automatically
 #   --dns-qps N     DNS queries/sec for brute forcing (default: 500)
 #   --secrets FILE  BBOT API keys for this run, in secrets.yml format
 #                   (top-level "modules:"). Layered over ~/.config/bbot/secrets.yml
@@ -75,6 +72,14 @@
 #   --bscope-port N bscope port (default: 7373)
 #   -y              non-interactive: don't pause before the active scan
 #   -h              this help
+#
+# Long scans: started from a terminal outside tmux, recon.sh restarts itself in
+# a tmux session ("recon") so a dropped connection doesn't stop it - reconnect
+# with: tmux attach -t recon. The first time it sees a machine that isn't ready
+# for long scans (no swap on a small machine, linger off), it offers to run
+# setup_host.sh with sudo once. Under memory pressure every BBOT scan is slowed
+# down, not killed: it runs in its own systemd scope with a MemoryHigh limit,
+# and on machines with under 8 GB of RAM BBOT and nuclei throttle earlier.
 #
 # Needs: bbot (3.x), python3, landlord.py and bscope.py on PATH or beside this
 #        script, plus netaddr + requests + openpyxl for landlord.
@@ -131,6 +136,7 @@ find_helper() {
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # ---------------------------------------------------------------- args
+ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case $1 in
     -s) SCOPE=$2; shift 2 ;;
@@ -146,6 +152,8 @@ while [ $# -gt 0 ]; do
     --active-preset) ACTIVE_PRESETS=$2; PRESETS_SET=1; shift 2 ;;
     --active-modules) ACTIVE_MODULES=$2; MODULES_SET=1; shift 2 ;;
     --no-config-tuning) ACTIVE_CONFIG=(); NO_TUNING=1; shift ;;
+    --light) LIGHT=1; shift ;;
+    --no-tmux) NO_TMUX=1; shift ;;
     --dns-qps) DNS_QPS=$2; shift 2 ;;
     --secrets) SECRETS=$2; shift 2 ;;
     --no-serve) NO_SERVE=1; shift ;;
@@ -172,67 +180,162 @@ fi
 have bbot || die "bbot not found. Install it: pipx install bbot"
 have python3 || die "python3 not found."
 
-# ---------------------------------------------------------------- memory safety
-# nuclei and the screenshot browsers can use more RAM than a small VM has. When
-# the kernel's OOM killer then kills nuclei, systemd by default stops the whole
-# unit it ran in - the tmux pane or the SSH session - taking your shell and this
-# script with it. So every BBOT call runs in its own transient systemd scope:
-#   OOMPolicy=continue   an OOM kill inside the scan doesn't stop the rest of it
-#   MemoryMax            the scan is capped below total RAM (where the memory
-#                        controller is delegated), so the OOM kill stays inside
-#                        the scan instead of hitting the whole machine
-#   OOMScoreAdjust=500   if the machine does run out, the scan is killed first,
-#                        not sshd, tmux or your shell
-MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
-MEM_TOTAL_KB=${MEM_TOTAL_KB:-0}
-SWAP_TOTAL_KB=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
-SWAP_TOTAL_KB=${SWAP_TOTAL_KB:-0}
-mem_gb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }
-SCOPE_RUN=()
-if have systemd-run && [ "$MEM_TOTAL_KB" -gt 0 ]; then
-  # Leave 512 MB (or a quarter of RAM on tiny machines) for everything else.
-  RESERVE_KB=524288
-  [ $((MEM_TOTAL_KB / 4)) -lt "$RESERVE_KB" ] && RESERVE_KB=$((MEM_TOTAL_KB / 4))
-  SCAN_MEM_MAX="$(( (MEM_TOTAL_KB - RESERVE_KB) / 1024 ))M"
-  _base=(systemd-run --user --scope --quiet --collect -p OOMScoreAdjust=500 -p MemoryMax="$SCAN_MEM_MAX")
-  # Older systemd doesn't accept OOMPolicy on a scope. Without it an OOM kill
-  # stops the scan's own scope - the scan ends, but your shell and tmux survive.
-  if "${_base[@]}" -p OOMPolicy=continue true >/dev/null 2>&1; then
-    SCOPE_RUN=("${_base[@]}" -p OOMPolicy=continue); SCOPE_OOM=continue
-  elif "${_base[@]}" true >/dev/null 2>&1; then
-    SCOPE_RUN=("${_base[@]}"); SCOPE_OOM=stop
-  fi
-fi
-if [ "${#SCOPE_RUN[@]}" -gt 0 ]; then
-  err "[*] Memory: $(mem_gb "$MEM_TOTAL_KB") GB RAM. BBOT scans run in their own systemd scope (max $SCAN_MEM_MAX)."
-  if [ "$SCOPE_OOM" = continue ]; then
-    err "    Running out of memory kills only the scan's process (usually nuclei); the scan,"
-    err "    this script, your shell and tmux keep going."
+# ---------------------------------------------------------------- keep running after a disconnect
+# A scan takes hours. Started from a plain SSH terminal, it dies with the
+# connection. So when run interactively outside tmux/screen, restart this script
+# inside a new tmux session; the window stays open when it finishes so the
+# summary can be read. RECON_NO_TMUX=1 or --no-tmux turns this off.
+if [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ] && [ "${NO_TMUX:-0}" != 1 ] && [ "${RECON_NO_TMUX:-0}" != 1 ] \
+   && [ -t 0 ] && [ -t 1 ]; then
+  if have tmux; then
+    _sess=recon; _n=2
+    while tmux has-session -t "=$_sess" 2>/dev/null; do _sess="recon$_n"; _n=$((_n + 1)); done
+    err "[*] Starting inside tmux session '$_sess' so the scan keeps running if your connection drops."
+    err "    Reconnect any time with:  tmux attach -t $_sess"
+    exec tmux new-session -s "$_sess" -c "$PWD" \
+      bash -c 'bash "$0" "$@"; rc=$?; echo; echo "[recon.sh finished (exit $rc). Press Enter to close this tmux window.]"; read -r _' \
+      "$SELF_DIR/$(basename "${BASH_SOURCE[0]}")" "${ORIG_ARGS[@]}"
   else
-    err "    Running out of memory ends the scan, but not this script, your shell or tmux."
+    err "[!] tmux isn't installed, so this scan stops if your connection drops."
+    err "    Install it once with: sudo apt install tmux"
   fi
-else
-  err "[!] Memory: couldn't start BBOT in its own systemd scope (no systemd user session?)."
-  err "    If the scan runs out of memory, systemd may close your SSH session or tmux pane."
-  # Without a scope, at least make the scan the OOM killer's first choice.
-  { echo 500 > /proc/self/oom_score_adj; } 2>/dev/null || true
 fi
-# Run BBOT through the memory-safe scope when we have one.
-run_bbot() { "${SCOPE_RUN[@]}" bbot "$@"; }
+[ -n "${TMUX:-}" ] && _s=$(tmux display-message -p '#S' 2>/dev/null) \
+  && err "[*] Running in tmux session '$_s'. Detach: Ctrl+b then d. Reconnect: tmux attach -t $_s"
 
-# Under 8 GB of RAM: fewer nuclei templates in parallel and smaller nuclei
-# batches (nuclei's memory grows with both), and two screenshot browsers.
+# ---------------------------------------------------------------- machine readiness
+MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null); MEM_TOTAL_KB=${MEM_TOTAL_KB:-0}
+read_swap() { SWAP_TOTAL_KB=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null); SWAP_TOTAL_KB=${SWAP_TOTAL_KB:-0}; }
+read_swap
+mem_gb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }
 LOW_MEM=0
-if [ "$MEM_TOTAL_KB" -gt 0 ] && [ "$MEM_TOTAL_KB" -lt 8000000 ]; then
-  LOW_MEM=1
-  if [ "${NO_TUNING:-0}" != 1 ]; then
-    ACTIVE_CONFIG+=(modules.nuclei.concurrency=10 modules.nuclei.batch_size=50 modules.gowitness.threads=2)
+[ "$MEM_TOTAL_KB" -gt 0 ] && [ "$MEM_TOTAL_KB" -lt 8000000 ] && LOW_MEM=1
+
+# What a long scan needs from the machine (see setup_host.sh):
+#   swap on a small machine - so the memory limit below slows the scan instead of
+#                             the kernel killing it
+#   linger                  - so systemd doesn't stop the scan after you log out
+#   systemd-oomd held off   - so it doesn't kill the session of a throttled scan
+host_needs() {
+  NEEDS=()
+  [ "$LOW_MEM" = 1 ] && [ "$SWAP_TOTAL_KB" -eq 0 ] \
+    && NEEDS+=("swap (this machine has $(mem_gb "$MEM_TOTAL_KB") GB of RAM and none)")
+  [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = no ] \
+    && NEEDS+=("linger (scans keep running after you log out)")
+  systemctl is-active --quiet systemd-oomd 2>/dev/null \
+    && [ ! -f /etc/systemd/system/user@.service.d/zz-recon-no-oomd.conf ] \
+    && NEEDS+=("systemd-oomd held off (it kills sessions under memory pressure)")
+}
+host_needs
+if [ "${#NEEDS[@]}" -gt 0 ]; then
+  err ""
+  err "[!] This machine isn't ready for long scans yet. Missing:"
+  for _x in "${NEEDS[@]}"; do err "      - $_x"; done
+  SETUP_CMD="sudo $SELF_DIR/setup_host.sh --user $USER"
+  if [ "$YES" != 1 ] && { : </dev/tty; } 2>/dev/null; then
+    read -rp "Prepare it now? Needs your sudo password once. [Y/n] " _go </dev/tty || _go=n
+    case "$(printf '%s' "$_go" | tr -cd '[:alpha:]' | tr 'A-Z' 'a-z')" in
+      ""|y|yes) sudo bash "$SELF_DIR/setup_host.sh" --user "$USER" \
+                  || err "[!] Setup didn't finish. You can retry later with: $SETUP_CMD" ;;
+      *) err "[*] Skipped. Run it later with: $SETUP_CMD" ;;
+    esac
+    read_swap; host_needs
+  else
+    err "    Prepare it once with: $SETUP_CMD"
   fi
-  err "[*] Under 8 GB of RAM: the active scan runs nuclei and screenshots with less parallelism${NO_TUNING:+ (skipped: --no-config-tuning)}."
-  if [ "$SWAP_TOTAL_KB" -eq 0 ]; then
-    err "    No swap is configured. A swap file gives the scan headroom; to add 4 GB:"
-    err "      sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile"
-  fi
+  err ""
+fi
+
+# ---------------------------------------------------------------- memory: slow down, don't die
+# Every BBOT call runs in its own transient systemd scope:
+#   MemoryHigh (70% of RAM)  above it the kernel throttles the scan and pushes its
+#                            memory to swap. It never kills anything for going
+#                            over (a hard MemoryMax cap would OOM-kill instead).
+#   OOMPolicy=continue       if one tool is OOM-killed anyway, the rest of the
+#                            scan keeps going instead of systemd stopping it all
+# and the scan's OOM score is raised, so if the whole machine still runs out it
+# is the scan that's picked - never sshd, tmux or your shell. Being its own scope
+# also means an OOM kill can't take down the tmux pane or SSH session. Without
+# swap the throttle has little to work with, which is why setup_host.sh adds it.
+SCOPE_RUN=(); SCOPE_PROPS=""; SCOPE_ERR=""
+if have systemd-run && [ "$MEM_TOTAL_KB" -gt 0 ]; then
+  SCAN_MEM_HIGH="$(( MEM_TOTAL_KB * 7 / 10 / 1024 ))M"
+  # Fallbacks for older systemd: without OOMPolicy an OOM kill stops the scan's
+  # own scope; a bare scope still keeps that kill away from your shell and tmux.
+  for _props in "OOMPolicy=continue MemoryHigh=$SCAN_MEM_HIGH" "MemoryHigh=$SCAN_MEM_HIGH" "-"; do
+    _p=(); [ "$_props" != - ] && for _x in $_props; do _p+=(-p "$_x"); done
+    if _e=$(systemd-run --user --scope --quiet --collect "${_p[@]}" true 2>&1 >/dev/null); then
+      SCOPE_RUN=(systemd-run --user --scope --quiet --collect "${_p[@]}"); SCOPE_PROPS=$_props; break
+    fi
+    [ -z "$SCOPE_ERR" ] && SCOPE_ERR=${_e:-failed}
+  done
+fi
+_swap_note="no swap"; [ "$SWAP_TOTAL_KB" -gt 0 ] && _swap_note="$(mem_gb "$SWAP_TOTAL_KB") GB swap"
+if [ "${#SCOPE_RUN[@]}" -gt 0 ]; then
+  case "$SCOPE_PROPS" in
+    OOMPolicy=continue*)
+      err "[*] Memory: $(mem_gb "$MEM_TOTAL_KB") GB RAM, $_swap_note. Above $SCAN_MEM_HIGH the scan is slowed down, not killed." ;;
+    MemoryHigh=*)
+      err "[*] Memory: $(mem_gb "$MEM_TOTAL_KB") GB RAM, $_swap_note. Above $SCAN_MEM_HIGH the scan is slowed down, not killed."
+      err "    (This systemd can't keep a scan going after a tool is OOM-killed; your shell and tmux are still safe.)" ;;
+    *)
+      err "[!] Memory: this systemd can't slow the scan down (systemd: $SCOPE_ERR)."
+      err "    If it runs out of memory the scan stops, but your shell and tmux are safe." ;;
+  esac
+else
+  err "[!] Memory: couldn't give the scan its own systemd scope${SCOPE_ERR:+ (systemd: $SCOPE_ERR)}."
+  err "    If it runs out of memory, systemd may close this tmux pane or SSH session."
+fi
+# Run BBOT in that scope with a raised OOM score. The subshell keeps this
+# script's own score normal; systemd-run --scope execs bbot in the same process.
+run_bbot() (
+  { echo 500 > /proc/self/oom_score_adj; } 2>/dev/null
+  exec "${SCOPE_RUN[@]}" bbot "$@"
+)
+
+# Small machines (under 8 GB): throttle earlier instead of growing.
+#   BBOT        slows intake from 70% system memory instead of 90%, checking every
+#               5s instead of 15s; 15 web request threads instead of 50
+#   nuclei      10 templates in parallel instead of 25, 50 targets per run, not 200
+#   gowitness   2 screenshot browsers instead of 2 per CPU
+# BBOT takes -c as one list, so the passive scan adds BBOT_THROTTLE to its own -c.
+#
+# BBOT refuses to start a scan with a -c option it doesn't know, and options
+# differ between BBOT builds. So each one is checked against the installed BBOT
+# first and skipped (with a note) if it isn't there.
+BBOT_PY=$(head -1 "$(command -v bbot)" 2>/dev/null | sed -n 's/^#![[:space:]]*//p' | awk '{print $1}')
+BBOT_PKG=""
+[ -x "$BBOT_PY" ] && BBOT_PKG=$("$BBOT_PY" -c 'import bbot, os; print(os.path.dirname(bbot.__file__))' 2>/dev/null)
+bbot_knows() {   # bbot_knows KEY=VALUE: does this BBOT install have that option?
+  [ -n "$BBOT_PKG" ] && [ -d "$BBOT_PKG" ] || return 0   # can't tell: trust it
+  local k=${1%%=*} mod opt f
+  case $k in
+    modules.*.*)
+      mod=${k#modules.}; opt=${mod#*.}; mod=${mod%%.*}
+      f=$(find "$BBOT_PKG/modules" -name "$mod.py" 2>/dev/null | head -1)
+      [ -n "$f" ] && grep -qw "$opt" "$f" ;;
+    *) grep -qE "^[[:space:]]*${k##*.}:" "$BBOT_PKG/defaults.yml" 2>/dev/null ;;
+  esac
+}
+known_opts() {   # known_opts KEY=VALUE... -> KNOWN=(the ones this BBOT has)
+  KNOWN=(); local x
+  for x in "$@"; do
+    if bbot_knows "$x"; then KNOWN+=("$x")
+    else err "    (this BBOT version has no '${x%%=*}' option; skipped)"; fi
+  done
+}
+BBOT_THROTTLE=()
+if [ "$LOW_MEM" = 1 ] && [ "${NO_TUNING:-0}" != 1 ]; then
+  err "[*] Under 8 GB of RAM: BBOT, nuclei and screenshots throttle earlier (slower, but they finish)."
+  known_opts max_mem_percent=70 status_frequency=5; BBOT_THROTTLE=("${KNOWN[@]}")
+  known_opts modules.http.threads=15 modules.nuclei.concurrency=10 modules.nuclei.batch_size=50 \
+             modules.gowitness.threads=2
+  ACTIVE_CONFIG+=("${BBOT_THROTTLE[@]}" "${KNOWN[@]}")
+fi
+# --light: skip nuclei's info-severity templates (about a third of them).
+if [ "${LIGHT:-0}" = 1 ]; then
+  err "[*] --light: nuclei skips info-severity templates."
+  known_opts modules.nuclei.exclude_severity=info; ACTIVE_CONFIG+=("${KNOWN[@]}")
 fi
 
 # --secrets: BBOT's -c only takes inline key=value pairs, but -p takes a preset
@@ -573,7 +676,7 @@ PASSIVE_DIR="$OUT/01_passive"
 # API-only, isn't in the subdomain-enum preset, and is skipped when no key is set.
 run_bbot -t "$SCOPE" -s "$SEEDS" \
      -p subdomain-enum "${SECRETS_PRESET[@]}" -m dehashed -rf passive -em viewdns \
-     -c dns.brute_threads="$DNS_QPS" \
+     -c dns.brute_threads="$DNS_QPS" "${BBOT_THROTTLE[@]}" \
      -n "passive_$RUN_ID" -o "$PASSIVE_DIR" -y \
   || die "Passive BBOT scan failed."
 
@@ -903,6 +1006,14 @@ elif [ "${TRUSTED_COUNT:-0}" -gt 0 ]; then
     [ -n "$_d" ] && err "      $_d  ->  $_w"
   done < "$TRUSTED_EXTRA"
   err "    Remove any line from $ACTIVE_TARGETS now to skip it."
+fi
+
+# A small machine with no swap (setup declined or failed): the throttle has
+# little to work with, so the active scan can still run out of memory.
+if [ "$LOW_MEM" = 1 ] && [ "$SWAP_TOTAL_KB" -eq 0 ]; then
+  err ""
+  err "[!] MEMORY RISK: $(mem_gb "$MEM_TOTAL_KB") GB RAM and no swap. The active scan may still run out"
+  err "    of memory. Prepare the machine first: sudo $SELF_DIR/setup_host.sh --user $USER"
 fi
 
 if [ "$YES" != 1 ]; then
