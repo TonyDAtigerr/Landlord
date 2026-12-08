@@ -63,6 +63,11 @@
 #                   the small-machine settings below)
 #   --light         faster, lighter active scan: skip nuclei's info-severity
 #                   templates (about a third of them). Fewer informational findings.
+#   --resume [RUN_ID]  run only the active scan for an earlier run whose passive
+#                   scan finished (stopped at the prompt, passive-only, or the
+#                   connection dropped). Reuses that run's discovery, redoes the
+#                   quick scope check, then asks before scanning. Give the same
+#                   -s and -d as before. RUN_ID defaults to the newest passive run.
 #   --no-tmux       don't start inside tmux automatically
 #   --dns-qps N     DNS queries/sec for brute forcing (default: 500)
 #   --secrets FILE  BBOT API keys for this run, in secrets.yml format
@@ -156,6 +161,10 @@ while [ $# -gt 0 ]; do
     --no-config-tuning) ACTIVE_CONFIG=(); NO_TUNING=1; shift ;;
     --light) LIGHT=1; shift ;;
     --no-tmux) NO_TMUX=1; shift ;;
+    --resume)
+      RESUME=newest
+      if [ $# -gt 1 ] && [[ $2 =~ ^[0-9]{8}_[0-9]{6}$ ]]; then RESUME=$2; shift; fi
+      shift ;;
     --dns-qps) DNS_QPS=$2; shift 2 ;;
     --secrets) SECRETS=$2; shift 2 ;;
     --no-serve) NO_SERVE=1; shift ;;
@@ -371,6 +380,8 @@ fi
 # ==================================================================
 # STEP 0: Seed prep (no -d given) - scope IPs -> hostnames -> root domains
 # ==================================================================
+[ -n "${RESUME:-}" ] && [ "${#SEEDS_IN[@]}" -eq 0 ] \
+  && die "--resume needs the same -s and -d as the run you're resuming."
 if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
   [ "$TRUST_SEEDS" = 1 ] && die "--trust-seeds needs the client's domains with -d."
   have jq   || die "jq not found (needed for azmap / crt.sh parsing)."
@@ -526,6 +537,10 @@ BSCOPE=("${HELPER[@]}")
 if   [ "$PASSIVE_ONLY" = 1 ]; then MODE=passive
 elif [ "$ACTIVE_ONLY" = 1 ];  then MODE=active
 fi
+if [ -n "${RESUME:-}" ]; then
+  [ -n "$MODE" ] && die "--resume runs the active scan for an earlier passive run; leave out --passive-only / --active-only."
+  MODE=both
+fi
 if [ -z "$MODE" ]; then
   if [ "$YES" != 1 ] && { : </dev/tty; } 2>/dev/null; then
     err "Choose a scan mode:"
@@ -565,12 +580,50 @@ OUT=$(cd "$OUT" && pwd)
 # reusing one name would mix runs together. runs.txt records every run.
 RUN_ID=$(date +%Y%m%d_%H%M%S)
 RUNS_LOG="$OUT/runs.txt"
+
+# --resume: the passive output.json to reuse instead of running discovery again.
+RESUME_JSON=""
+if [ -n "${RESUME:-}" ]; then
+  if [ "$RESUME" = newest ]; then
+    _d=$(ls -1d "$OUT"/01_passive/passive_* 2>/dev/null | sort | tail -1)
+  else
+    _d="$OUT/01_passive/passive_$RESUME"
+  fi
+  if [ -z "$_d" ] || [ ! -f "$_d/output.json" ]; then
+    err "[!] No passive scan to resume${RESUME:+ (${RESUME/newest/newest run})} in $OUT."
+    err "    Passive runs here:"
+    ls -1d "$OUT"/01_passive/passive_* 2>/dev/null | sed 's#.*/passive_#      #' >&2
+    die "Nothing to resume. Check the run ID in runs.txt, or use -o for the right folder."
+  fi
+  RESUME_JSON="$_d/output.json"
+  RESUME_ID=${_d##*/passive_}
+fi
+
+# The command that resumes this run later (printed if it stops before the
+# active scan): the same arguments, minus any mode flag, plus --resume.
+resume_cmd() {
+  local a out=() skip=0
+  for a in "${ORIG_ARGS[@]}"; do
+    if [ "$skip" = 1 ]; then skip=0; [[ $a =~ ^[0-9]{8}_[0-9]{6}$ ]] && continue; fi
+    case $a in
+      --passive-only|--active-only|-y) continue ;;
+      --resume) skip=1; continue ;;
+    esac
+    out+=("$a")
+  done
+  local name self
+  name=$(basename "${BASH_SOURCE[0]}")
+  self="$SELF_DIR/$name"
+  [ "$SELF_DIR" = "$PWD" ] && self="./$name"
+  printf '%q ' "$self" "${out[@]}"; printf -- '--resume %s' "$1"
+}
 log_run() {   # log_run STATUS
   {
     echo "$(date '+%Y-%m-%d %H:%M')  run $RUN_ID  mode=$MODE  $1"
     [ -n "$PASSIVE_JSON" ] && echo "    passive: ${PASSIVE_JSON#"$OUT"/}"
     [ -n "$ACTIVE_JSON" ]  && echo "    active : ${ACTIVE_JSON#"$OUT"/}"
     [ -n "$ACTIVE_JSON" ]  && echo "    reopen : ./bscope.sh $RUN_ID"
+    [ -n "${RESUME_HINT:-}" ] && echo "    resume : $RESUME_HINT"
     echo ""
   } >> "$RUNS_LOG"
 }
@@ -686,8 +739,13 @@ if [ "$MODE" != active ]; then
 # ==================================================================
 # STEP 1: Passive discovery
 # ==================================================================
-err "### STEP 1/4  Passive discovery (BBOT subdomain-enum + dehashed, passive only)"
 PASSIVE_DIR="$OUT/01_passive"
+if [ -n "$RESUME_JSON" ]; then
+err "### STEP 1/4  Passive discovery: reusing run $RESUME_ID (--resume)"
+PASSIVE_JSON="$RESUME_JSON"
+err "[*] Skipping the passive BBOT scan; using $PASSIVE_JSON"
+else
+err "### STEP 1/4  Passive discovery (BBOT subdomain-enum + dehashed, passive only)"
 # -t scope + seeds: scope is the IPs, seeds are the domains BBOT starts from.
 # -rf passive keeps BBOT from touching the client. -em viewdns drops noisy reverse WHOIS.
 # -m dehashed searches DeHashed for leaked credentials on the seed domains. It's
@@ -699,7 +757,10 @@ run_bbot -t "$SCOPE" -s "$SEEDS" \
   || die "Passive BBOT scan failed."
 
 PASSIVE_JSON="$PASSIVE_DIR/passive_$RUN_ID/output.json"
+fi
 [ -f "$PASSIVE_JSON" ] || die "Expected BBOT output not found: $PASSIVE_JSON"
+# The passive run the active scan can resume from (this one, or the reused one)
+PASSIVE_ID=${RESUME_ID:-$RUN_ID}
 
 # Every hostname BBOT discovered -> flat list for landlord
 ALL_HOSTS="$OUT/all_hostnames.txt"
@@ -937,7 +998,10 @@ if [ "$MODE" = passive ]; then
   err "[*] Passive mode. Stopping after scope verification."
   err "    For the client: $LAND_XLSX (full report)"
   err "                    $OOS_XLSX (out-of-scope / cloud hosts to confirm)"
-  err "    Run the active scan later with the confirmed in-scope hosts."
+  RESUME_HINT=$(resume_cmd "$PASSIVE_ID")
+  err ""
+  err "    To run the active scan later, without repeating discovery:"
+  err "      $RESUME_HINT"
   log_run "passive only, $INSCOPE_COUNT host(s) in scope"
   exit 0
 fi
@@ -1048,6 +1112,11 @@ if [ "$YES" != 1 ]; then
       case "$go" in
         y|yes) break ;;
         ""|n|no) err "[*] Stopped before active scan. Passive results and scope report are in $OUT."
+                 if [ "$MODE" = both ]; then
+                   RESUME_HINT=$(resume_cmd "$PASSIVE_ID")
+                   err "    To run the active scan later, without repeating discovery:"
+                   err "      $RESUME_HINT"
+                 fi
                  log_run "stopped before the active scan"; exit 0 ;;
         *) err "    Please type y or n." ;;
       esac
@@ -1104,9 +1173,11 @@ jq -r 'select(.type=="OPEN_TCP_PORT") | .data' "$ACTIVE_JSON" 2>/dev/null \
 # Live web URLs, like httpx output. urls.txt is one URL per line (feed it to
 # other tools); urls_detailed.txt adds the status code and page title.
 # Wayback-only URL_UNVERIFIED events are left out: they weren't seen live.
-jq -r 'select(.type=="URL") | .data | strings' "$ACTIVE_JSON" 2>/dev/null \
+jq -r 'select(.type=="URL") | (.data_json // .data) | (if type == "object" then .url else . end) | strings' \
+  "$ACTIVE_JSON" 2>/dev/null \
   | sort -u > "$OUT/urls.txt"
-jq -r 'select(.type=="HTTP_RESPONSE") | .data | objects
+# BBOT writes dict-valued event data under "data_json" (plain strings under "data")
+jq -r 'select(.type=="HTTP_RESPONSE") | (.data_json // .data) | objects
        | "\(.url) [\(.status_code // "")] [\(.title // "" | gsub("[\r\n]+"; " "))]"' \
   "$ACTIVE_JSON" 2>/dev/null | sort -u > "$OUT/urls_detailed.txt"
 err "[+] Live URLs: $(awk 'NF' "$OUT/urls.txt" | wc -l | tr -d ' ') -> $OUT/urls.txt"
@@ -1138,7 +1209,8 @@ else
       { h=tolower($1); sub(/^https?:\/\//, "", h); sub(/[\/?#].*$/, "", h)
         sub(/:[0-9]+$/, "", h); if (h in ok) print }' "$JS_DIR/inscope_hosts.txt" -
   }
-  jq -r 'select(.type=="URL" or .type=="URL_UNVERIFIED") | .data | strings' "$ACTIVE_JSON" 2>/dev/null \
+  jq -r 'select(.type=="URL" or .type=="URL_UNVERIFIED") | (.data_json // .data)
+         | (if type == "object" then .url else . end) | strings' "$ACTIVE_JSON" 2>/dev/null \
     | grep -iE '^https?://[^?#]+\.m?js([?#]|$)' | in_scope_urls | sort -u | head -n 3000 \
     | awk '{ printf "%d\t%s\n", NR, $0 }' > "$JS_DIR/js_urls.tsv"
   JS_COUNT=$(awk 'NF' "$JS_DIR/js_urls.tsv" | wc -l | tr -d ' ')
@@ -1220,8 +1292,9 @@ SHOTS_ARG=()
 [ -n "$SHOTS_DIR" ] && { SHOTS_ARG=(--shots "$SHOTS_DIR"); err "[+] Screenshots: $SHOTS_DIR"; }
 
 TRUST_NOTE=""
-[ "$TRUST_SEEDS" = 1 ] && [ "$MODE" = active ] && TRUST_NOTE=", trusted seeds: all $SEED_COUNT"
-[ "$TRUST_SEEDS" = 1 ] && [ "$MODE" != active ] && TRUST_NOTE=", trusted seeds: $TRUSTED_COUNT outside scope IPs"
+[ -n "$RESUME_JSON" ] && TRUST_NOTE=", resumed from passive run $RESUME_ID"
+[ "$TRUST_SEEDS" = 1 ] && [ "$MODE" = active ] && TRUST_NOTE+=", trusted seeds: all $SEED_COUNT"
+[ "$TRUST_SEEDS" = 1 ] && [ "$MODE" != active ] && TRUST_NOTE+=", trusted seeds: $TRUSTED_COUNT outside scope IPs"
 log_run "$ACTIVE_COUNT target(s), ${VULN_COUNT:-0} finding(s)$TRUST_NOTE"
 
 err ""

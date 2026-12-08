@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Stand-in for jsluice used by the offline tests. Prints jsluice-format JSON
+# lines: for "urls", an in-scope endpoint (resolved against -R like the real
+# tool), one with a runtime placeholder, and a third-party URL that recon.sh
+# must filter out; for "secrets", two secrets.
+mode=$1; shift
+site=""
+while [ $# -gt 1 ]; do
+  case $1 in
+    -R) site=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+f=$1
+if [ "$mode" = urls ]; then
+  echo "{\"url\":\"${site}api/v1/users\",\"queryParams\":[\"id\"],\"bodyParams\":[\"name\",\"role\"],\"method\":\"POST\",\"headers\":{\"X-Api\":\"1\"},\"type\":\"fetch\",\"filename\":\"$f\"}"
+  echo "{\"url\":\"${site}api/v1/items/EXPR\",\"queryParams\":[],\"bodyParams\":[],\"method\":\"GET\",\"type\":\"fetch\",\"filename\":\"$f\"}"
+  echo "{\"url\":\"https://www.google-analytics.com/collect\",\"queryParams\":[],\"bodyParams\":[],\"method\":\"GET\",\"type\":\"fetch\",\"filename\":\"$f\"}"
+else
+  echo "{\"kind\":\"AWSAccessKey\",\"data\":{\"key\":\"AKIAIOSFODNN7EXAMPLE\"},\"filename\":\"$f\",\"severity\":\"high\"}"
+  echo "{\"kind\":\"GoogleAPIKey\",\"data\":{\"key\":\"AIzaEXAMPLE\"},\"filename\":\"$f\",\"severity\":\"low\"}"
+fi

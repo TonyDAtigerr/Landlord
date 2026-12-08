@@ -268,6 +268,24 @@ BBOT folders, so runs never overwrite or mix with each other:
 - The lists and reports in the top folder (`scope_report.xlsx`,
   `active_targets.txt`, ...) always reflect the latest run.
 
+### Running the active scan later (`--resume`)
+
+If a run stops after the passive scan (you answered no at the prompt, ran
+`--passive-only`, or the connection dropped while you were deciding), you don't
+need to repeat discovery. recon.sh prints the exact command when it stops, and
+`runs.txt` keeps it:
+
+```bash
+./recon.sh -s scope_ips.txt -d domains.txt -c "Client Name" --resume 20261201_143000
+```
+
+It reuses that run's passive results, redoes the scope check (a few minutes of
+DNS lookups, so the IPs are current), shows the usual summary and asks before
+the active scan. The active scan gets a new run ID. Leave out the run ID to
+resume the newest passive run. Give the same `-s` and `-d` as the original
+run, and add any active-scan options you want (`--light`, `--trust-seeds`,
+`--deep`).
+
 ### Pick your starting point
 
 **IPs and domains (the normal case).** Run the full pipeline as above.
@@ -395,6 +413,7 @@ belong to separate businesses under separate contracts, so ask when in doubt.
 | `--active-modules` | "M ..." | Replace the active-scan BBOT modules. |
 | `--no-config-tuning` | | Turn off the default scan tuning (WAF avoidance, bounded spider, small-machine throttling, etc.). |
 | `--light` | | Faster, lighter active scan: nuclei skips its info-severity templates (about a third of them), so you get fewer informational findings. |
+| `--resume [RUN_ID]` | | Run only the active scan for an earlier run whose passive scan finished, without repeating discovery. See [Running the active scan later](#running-the-active-scan-later---resume). |
 | `--no-tmux` | | Don't restart inside tmux automatically. |
 | `--dns-qps` | N | DNS brute-force queries/sec (default 500). |
 | `--gcp` | | Also check Google Cloud ranges (Azure and AWS are always checked). |
@@ -1067,6 +1086,29 @@ Remediation.
 
 BBOT 3.x and Python 3.10+. BBOT's CLI changed a lot in 3.0 (`--strict-scope`,
 the `-t`/`-s` target/seed split), so 2.x won't work.
+
+## Tests
+
+`tests/run.sh` checks the whole toolkit offline in about a minute, with
+stand-ins for BBOT and jsluice, so nothing is scanned and no network is used
+beyond localhost:
+
+- **Lint:** ruff and shellcheck, when installed.
+- **Unit tests:** bscope (parsing, command safety, the dashboard's request
+  checks, exports), landlord and report.py.
+- **End to end:** full recon.sh runs in every mode, plus `--resume`,
+  `--trust-seeds`, `--light`, the jsluice step and past bugs.
+- **Dashboard:** every tab in headless Chrome, when `CHROME_BIN` points at a
+  Chrome or Chromium binary (needs Node 22+).
+
+```bash
+pip install -r requirements.txt ruff shellcheck-py
+tests/run.sh                          # KEEP=1 keeps the work folder to look at
+CHROME_BIN=/usr/bin/google-chrome tests/run.sh    # include the dashboard test
+```
+
+Run it before pushing a change: the toolkit is used by other people, and a broken
+scan is expensive to find out about mid-engagement.
 
 ## License
 

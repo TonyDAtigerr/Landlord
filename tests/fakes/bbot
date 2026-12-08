@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Stand-in for BBOT used by the offline tests. Records its arguments (one call
+# per line in $BBOT_LOG) and writes a small, realistic output.json to
+# <-o>/<-n>/output.json: DNS names for the passive scan; ports, URLs, a page
+# title and a finding for the active scan. With $FAKE_JS_BASE set (a local web
+# server), the active scan also reports that server's JavaScript files.
+printf 'bbot' >> "${BBOT_LOG:-/dev/null}"
+printf ' %q' "$@" >> "${BBOT_LOG:-/dev/null}"
+echo >> "${BBOT_LOG:-/dev/null}"
+
+name=""; out=""; brief=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -n) name=$2; shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    --brief) brief=1; shift ;;
+    *) shift ;;
+  esac
+done
+
+# seed prep (--brief): tab-separated TYPE / SCOPE / DATA lines on stdout
+if [ "$brief" = 1 ]; then
+  printf 'DNS_NAME\tin-scope\tlocalhost\n'
+  exit 0
+fi
+
+dir="$out/$name"; mkdir -p "$dir"
+j="$dir/output.json"
+case $name in
+  passive_*)
+    cat > "$j" <<'EOF'
+{"type":"SCAN","data":"x","module":"TARGET","tags":[],"scope_distance":0}
+{"type":"DNS_NAME","data":"localhost","host":"localhost","module":"TARGET","tags":["in-scope"],"scope_distance":0}
+{"type":"DNS_NAME","data":"8.8.8.8","host":"8.8.8.8","module":"crt","tags":[],"scope_distance":0}
+EOF
+    ;;
+  active_*)
+    cat > "$j" <<'EOF'
+{"type":"SCAN","data":"x","module":"TARGET","tags":[],"scope_distance":0}
+{"type":"OPEN_TCP_PORT","data":"localhost:443","host":"localhost","module":"portscan","tags":["in-scope"],"scope_distance":0}
+{"type":"URL","data":"https://localhost/","host":"localhost","module":"http","tags":["in-scope","status-200"],"scope_distance":0}
+{"type":"URL","data":"https://localhost/login","host":"localhost","module":"http","tags":["in-scope","status-302"],"scope_distance":0}
+{"type":"URL","data_json":{"url":"https://localhost/api"},"host":"localhost","module":"http","tags":["in-scope"],"scope_distance":0}
+{"type":"HTTP_RESPONSE","data_json":{"url":"https://localhost/","status_code":200,"title":"Portal"},"host":"localhost","module":"http","tags":[],"scope_distance":0}
+{"type":"FINDING","data_json":{"description":"Exposed .git directory","host":"localhost","url":"https://localhost/.git/","severity":"HIGH","name":"Git Exposure"},"host":"localhost","module":"nuclei","tags":["in-scope"],"scope_distance":0}
+EOF
+    if [ -n "${FAKE_JS_BASE:-}" ]; then
+      h=${FAKE_JS_BASE#*://}; h=${h%%[:/]*}
+      {
+        echo "{\"type\":\"URL\",\"data\":\"$FAKE_JS_BASE/static/app.js\",\"host\":\"$h\",\"module\":\"http\",\"tags\":[\"in-scope\"],\"scope_distance\":0}"
+        echo "{\"type\":\"URL_UNVERIFIED\",\"data\":\"$FAKE_JS_BASE/static/vendor.js?v=3\",\"host\":\"$h\",\"module\":\"excavate\",\"tags\":[\"in-scope\"],\"scope_distance\":0}"
+        echo "{\"type\":\"URL_UNVERIFIED\",\"data\":\"$FAKE_JS_BASE/static/missing.js\",\"host\":\"$h\",\"module\":\"excavate\",\"tags\":[\"in-scope\"],\"scope_distance\":0}"
+        echo '{"type":"URL_UNVERIFIED","data":"https://cdn.thirdparty.example/lib.js","host":"cdn.thirdparty.example","module":"excavate","tags":[],"scope_distance":1}'
+      } >> "$j"
+    fi
+    ;;
+esac
+exit 0
