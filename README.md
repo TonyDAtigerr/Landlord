@@ -464,6 +464,10 @@ can paste them straight into the next command.
 - `inscope_hostnames.txt`, `inscope_ips_no_hostname.txt`: the two halves of
   the list above.
 - `open_ports.txt`: open ports BBOT confirmed, as `host:port`.
+- `urls.txt`: every live web URL the active scan found, one per line, like
+  httpx output. Wayback-only URLs that were never seen live are left out.
+- `urls_detailed.txt`: the same URLs with status code and page title, as
+  `URL [status] [title]`.
 
 **From seed prep (run without `-d`)**
 - `domains.txt`: the draft seed list to review. An existing `domains.txt` is
@@ -936,6 +940,7 @@ bbot -t active_targets.txt -s active_targets.txt \
      -n active -o 03_active -y
 
 jq -r 'select(.type=="OPEN_TCP_PORT") | .data' 03_active/active/output.json | sort -u > open_ports.txt
+jq -r 'select(.type=="URL") | .data | strings' 03_active/active/output.json | sort -u > urls.txt
 ```
 
 - `--deep` and `--active-preset` / `--active-modules` change `-p` and `-m`.

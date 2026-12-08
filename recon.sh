@@ -1078,6 +1078,15 @@ err "[+] Active scan complete -> $ACTIVE_JSON"
 # Open-port targets BBOT confirmed, as host:port (both modes).
 jq -r 'select(.type=="OPEN_TCP_PORT") | .data' "$ACTIVE_JSON" 2>/dev/null \
   | sort -u > "$OUT/open_ports.txt"
+# Live web URLs, like httpx output. urls.txt is one URL per line (feed it to
+# other tools); urls_detailed.txt adds the status code and page title.
+# Wayback-only URL_UNVERIFIED events are left out: they weren't seen live.
+jq -r 'select(.type=="URL") | .data | strings' "$ACTIVE_JSON" 2>/dev/null \
+  | sort -u > "$OUT/urls.txt"
+jq -r 'select(.type=="HTTP_RESPONSE") | .data | objects
+       | "\(.url) [\(.status_code // "")] [\(.title // "" | gsub("[\r\n]+"; " "))]"' \
+  "$ACTIVE_JSON" 2>/dev/null | sort -u > "$OUT/urls_detailed.txt"
+err "[+] Live URLs: $(awk 'NF' "$OUT/urls.txt" | wc -l | tr -d ' ') -> $OUT/urls.txt"
 # The complete in-scope IP list = IPs hostnames resolve to + bare in-scope IPs
 # with no hostname. Only available when the scope-check step ran (not active-only).
 INSCOPE_IPS=""
@@ -1133,6 +1142,8 @@ err "     Targets, 1 per host (Nessus): $ACTIVE_TARGETS"
 [ "$MODE" != active ]   && err "     In-scope hostnames        : $INSCOPE_HOSTS"
 [ "$MODE" != active ]   && err "     In-scope IPs, no hostname : $NOHOST_IPS"
 err "     Confirmed open ports      : $OUT/open_ports.txt"
+err "     Live URLs (httpx-style)   : $OUT/urls.txt"
+err "     URLs + status + title     : $OUT/urls_detailed.txt"
 err "   RAW BBOT OUTPUT:"
 [ "$MODE" != active ]   && err "     Passive                   : $PASSIVE_JSON"
 err "     Active                    : $ACTIVE_JSON"
