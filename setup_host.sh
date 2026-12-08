@@ -63,7 +63,7 @@ else
     fi
   fi
   # Keep it across reboots.
-  if grep -q "^$SWAPFILE " /proc/swaps && ! grep -qE "^[[:space:]]*$SWAPFILE[[:space:]]" /etc/fstab; then
+  if grep -q "^$SWAPFILE " /proc/swaps && ! grep -qE "^[[:space:]]*${SWAPFILE}[[:space:]]" /etc/fstab; then
     echo "$SWAPFILE none swap sw 0 0" >> /etc/fstab && say "Swap: added to /etc/fstab so it survives a reboot."
   fi
 fi

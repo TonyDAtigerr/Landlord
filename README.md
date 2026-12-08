@@ -484,7 +484,8 @@ can paste them straight into the next command.
 - `js_endpoints_detailed.tsv`: the same, with HTTP method, query and body
   parameters, and the script each was found in.
 - `js_secrets.txt`: possible secrets in that JavaScript (API keys, tokens).
-- `js/`: the downloaded scripts and raw jsluice output.
+- `03_active/active_<RUN_ID>/jsluice/`: the downloaded scripts and raw
+  jsluice output for that run. bscope reads it from there.
 
 **From seed prep (run without `-d`)**
 - `domains.txt`: the draft seed list to review. An existing `domains.txt` is
@@ -715,6 +716,14 @@ serves its app under a subpath, some endpoints may need that path added.
 `js_secrets.txt` lists possible secrets with the script they came from. Check
 each one by hand: many are public keys meant for the browser, such as map or
 analytics keys.
+
+**In the dashboard:** the **JS Endpoints** tab lists every endpoint with its
+method, parameters and the script it came from. You can filter by method or
+search, and copy or download the list as `.txt` or `.csv`. Possible secrets
+show up in **Findings** (module `jsluice`), so you triage them and they go into
+the report like any other finding. The Export menu and the XLSX workbook
+include the endpoints too. bscope reads them from the `jsluice` folder next to
+the run's `output.json`, or from `--jsluice DIR`.
 
 ### Cert Spotter looks stuck
 

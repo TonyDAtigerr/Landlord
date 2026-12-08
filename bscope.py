@@ -39,7 +39,6 @@ import json
 import os
 import posixpath
 import re
-import socket
 import sys
 import threading
 import time
@@ -442,7 +441,7 @@ RULES = [
 
     ("Leaked secret / credential",
      lambda ev: ev["type"] in ("SECRET", "PASSWORD", "HASHED_PASSWORD")
-                or _mod(ev, "trufflehog", "gitleaks")
+                or _mod(ev, "trufflehog", "gitleaks", "jsluice")
                 or _has(ev, "trufflehog", "gitleaks", "api key", "secret key",
                         "access key", "bearer token", "private key"),
      "A credential or high-entropy secret was found (code repo, JS bundle, "
@@ -1259,8 +1258,122 @@ def _read_events(path):
     return parse_csv(path)
 
 
-def load_events(path):
-    return dedupe_events(attach_display_hosts(_read_events(path)))
+def load_events(path, jsluice_dir=None):
+    """Parse a BBOT results file. jsluice secrets saved next to it (see
+    jsluice_dir_for) are added as findings; pass jsluice_dir="" to skip them."""
+    events = _read_events(path)
+    jd = jsluice_dir_for(path) if jsluice_dir is None else jsluice_dir
+    if jd:
+        events += [_js_secret_event(r) for r in _read_jsonl(os.path.join(jd, "secrets.jsonl"))]
+    return dedupe_events(attach_display_hosts(events))
+
+
+# --------------------------------------------------------------------------- #
+#  jsluice (JavaScript endpoints and secrets, saved by recon.sh)
+# --------------------------------------------------------------------------- #
+# recon.sh keeps jsluice results in a "jsluice" folder next to the active scan's
+# output.json: endpoints.jsonl (in-scope endpoints, relative paths resolved) and
+# secrets.jsonl (source = the script's URL). Secrets become FINDING events from
+# module "jsluice", so they're triaged, reported and exported like any finding.
+# Endpoints get their own tab and exports.
+
+def jsluice_dir_for(path):
+    d = os.path.join(os.path.dirname(os.path.abspath(path)), "jsluice")
+    return d if os.path.isdir(d) else ""
+
+
+def _read_jsonl(path):
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def _js_secret_event(r):
+    """A jsluice secrets record -> a normalized FINDING event."""
+    kind = str(r.get("kind") or "secret")
+    src = str(r.get("filename") or "")
+    data = r.get("data")
+    shown = (json.dumps(data, ensure_ascii=False, sort_keys=True)
+             if isinstance(data, (dict, list)) else str(data or ""))
+    if len(shown) > 400:
+        shown = shown[:400] + "..."
+    sev = str(r.get("severity") or "info").lower()
+    if sev not in SEV_RANK or sev == "unknown":
+        sev = "info"
+    host = ""
+    try:
+        host = urllib.parse.urlparse(src).hostname or ""
+    except ValueError:
+        pass
+    ev = _normalize("FINDING", {
+        "name": "Secret in JavaScript: %s" % kind,
+        "description": "jsluice found a possible %s secret in %s: %s"
+                       % (kind, src or "a JavaScript file", shown),
+        "host": host, "url": src, "severity": sev,
+    }, "jsluice", ["jsluice", "javascript-secret"])
+    # name the kind of secret, so an AWS key and a map key don't look alike;
+    # the report still finds the "Leaked secret / credential" writeup by keyword
+    ev["title"] = "Secret in JavaScript: %s" % kind
+    ev["raw"] = r
+    return ev
+
+
+def load_js_endpoints(jd):
+    """jsluice endpoints, merged by (url, method): parameters, headers and the
+    scripts they were found in are combined. Sorted by URL."""
+    if not jd:
+        return []
+    merged = {}
+    for r in _read_jsonl(os.path.join(jd, "endpoints.jsonl")):
+        u = str(r.get("url") or "").strip()
+        if not u:
+            continue
+        m = str(r.get("method") or "").upper()
+        e = merged.setdefault((u, m), {"url": u, "method": m, "query": [], "body": [],
+                                       "headers": [], "sources": []})
+        for key, field in (("query", "queryParams"), ("body", "bodyParams")):
+            for prm in r.get(field) or []:
+                prm = str(prm)
+                if prm and prm not in e[key]:
+                    e[key].append(prm)
+        hd = r.get("headers")
+        if isinstance(hd, dict):
+            for k, v in hd.items():
+                hv = "%s: %s" % (k, v)
+                if hv not in e["headers"]:
+                    e["headers"].append(hv)
+        src = str(r.get("filename") or "")
+        if src and src not in e["sources"]:
+            e["sources"].append(src)
+    return sorted(merged.values(), key=lambda e: (e["url"], e["method"]))
+
+
+def build_js_endpoints_csv(eps):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["URL", "Method", "Query params", "Body params", "Headers", "Found in"])
+    for e in eps:
+        w.writerow([e["url"], e["method"], ", ".join(e["query"]), ", ".join(e["body"]),
+                    "; ".join(e["headers"]), " ".join(e["sources"])])
+    return buf.getvalue()
+
+
+def build_js_endpoints_txt(eps):
+    urls = sorted({e["url"] for e in eps})
+    return "\n".join(urls) + ("\n" if urls else "")
 
 
 # --------------------------------------------------------------------------- #
@@ -1711,7 +1824,8 @@ _GENERIC_KW = [
  (("default credential", "default password", "weak password", "admin panel",
    "login panel", "exposed panel", "exposed login"), "Default / weak credentials or exposed login"),
  (("storage bucket", "s3 bucket", "blob container", "open bucket"), "Open cloud storage bucket"),
- (("api key", "secret key", "private key", "token leak", "credential"), "Leaked secret / credential"),
+ (("api key", "secret key", "private key", "token leak", "credential", "secret in javascript"),
+  "Leaked secret / credential"),
  (("cve-", "outdated", "end of life", "end-of-life", "deprecated version"), "Known-CVE / outdated technology"),
 ]
 
@@ -1915,7 +2029,7 @@ def _cmds_text(ev):
     return "\n".join(out)
 
 
-def build_xlsx(events, findings, assets, store, shots, src_name=""):
+def build_xlsx(events, findings, assets, store, shots, src_name="", js_endpoints=None):
     """A styled multi-sheet workbook mirroring the recon tabs. Stdlib only."""
     sheets = []                       # (name, xml)
 
@@ -2045,6 +2159,17 @@ def build_xlsx(events, findings, assets, store, shots, src_name=""):
         cols = [{"title": "URL", "width": 72, "kind": "wrap"}, {"title": "Type", "width": 16},
                 {"title": "Tags", "width": 40, "kind": "wrap"}]
         sheets.append(("URLs", _xl_sheet(cols, urows)))
+
+    # ---- JS Endpoints (jsluice) ----
+    if js_endpoints:
+        cols = [{"title": "URL", "width": 72, "kind": "wrap"}, {"title": "Method", "width": 10},
+                {"title": "Query params", "width": 30, "kind": "wrap"},
+                {"title": "Body params", "width": 30, "kind": "wrap"},
+                {"title": "Headers", "width": 30, "kind": "wrap"},
+                {"title": "Found in", "width": 60, "kind": "wrap"}]
+        rows = [[e["url"], e["method"], ", ".join(e["query"]), ", ".join(e["body"]),
+                 "\n".join(e["headers"]), "\n".join(e["sources"])] for e in js_endpoints]
+        sheets.append(("JS Endpoints", _xl_sheet(cols, rows)))
 
     # ---- Emails ----
     emails = collect_emails(events)
@@ -2308,6 +2433,7 @@ summary:hover>.caret{color:var(--accent);}
     <button class="tab" data-tab="assets">Assets</button>
     <button class="tab" data-tab="emails">Emails</button>
     <button class="tab" data-tab="urls">URLs</button>
+    <button class="tab" data-tab="jsep">JS Endpoints</button>
     <button class="tab" data-tab="shots">Screenshots</button>
     <button class="tab" data-tab="meta">Metadata</button>
   </div>
@@ -2320,6 +2446,8 @@ summary:hover>.caret{color:var(--accent);}
       <a href="/api/export?fmt=json" target="_blank">All events (JSON)</a>
       <a href="/api/export?fmt=xlsx">Workbook (XLSX)</a>
       <a href="/api/export?fmt=emails" target="_blank">Emails (.txt)</a>
+      <a href="/api/export?fmt=jsendpoints_csv" target="_blank">JS endpoints (CSV)</a>
+      <a href="/api/export?fmt=jsendpoints" target="_blank">JS endpoints (.txt)</a>
     </div>
   </div>
 </header>
@@ -2330,6 +2458,7 @@ summary:hover>.caret{color:var(--accent);}
   <section id="view-assets" style="display:none"></section>
   <section id="view-emails" style="display:none"></section>
   <section id="view-urls" style="display:none"></section>
+  <section id="view-jsep" style="display:none"></section>
   <section id="view-shots" style="display:none"></section>
   <section id="view-meta" style="display:none"></section>
 </main>
@@ -2353,7 +2482,7 @@ const SMAP = {}; STATUSES.forEach(s=>SMAP[s.key]=s);
 const SHOTST = CFG.shotStatuses||[]; const SHOTSMAP = {}; SHOTST.forEach(s=>SHOTSMAP[s.key]=s);
 let shotFilter='all';
 const BANDS = ['info','low','medium','high','critical'];  // index 1..5 via rank
-let DATA={findings:[],assets:[],emails:[],removed:[]}, SHOTS=[], SHOTMAP={}, TECHMAP={}, TAB='overview';
+let DATA={findings:[],assets:[],emails:[],jsendpoints:[],removed:[]}, SHOTS=[], SHOTMAP={}, TECHMAP={}, TAB='overview';
 let sevFilter=new Set(), statusFilter=new Set(), typeFilter='';
 let juicyOnly=false, newOnly=false, groupSimilar=false, selIdx=-1;
 const GROUP_LIMIT=40;              // affected targets shown before "show all"
@@ -2859,6 +2988,41 @@ function renderUrls(){
   document.getElementById('view-urls').innerHTML=h;
 }
 
+/* ---------------- JS ENDPOINTS (jsluice) ----------------
+   endpoints jsluice pulled out of the site's JavaScript, merged per URL+method. */
+let jsMethod='', JSLIST=[];
+function setJsMethod(m){jsMethod=(jsMethod===m?'':m);renderJsep();}
+function copyJsep(){if(!JSLIST.length)return toast('nothing to copy');
+  navigator.clipboard.writeText(JSLIST.join('\n')).then(()=>toast('copied '+JSLIST.length+' URLs'),()=>toast('copy failed'));}
+function renderJsep(){
+  flushNotes();
+  const all=DATA.jsendpoints||[];const s=q();
+  let rows=all;
+  if(jsMethod)rows=rows.filter(e=>(e.method||'?')===jsMethod);
+  if(s)rows=rows.filter(e=>[e.url,e.method,e.query.join(' '),e.body.join(' '),e.headers.join(' '),e.sources.join(' ')]
+    .join(' ').toLowerCase().includes(s));
+  JSLIST=[...new Set(rows.map(e=>e.url))].sort();
+  const meth={};all.forEach(e=>{const m=e.method||'?';meth[m]=(meth[m]||0)+1;});
+  let h='<div class="bar">';
+  Object.entries(meth).sort((a,b)=>b[1]-a[1]).forEach(([m,c])=>
+    h+=`<span class="chip ${jsMethod===m?'on':''}" style="${jsMethod===m?'background:var(--accent)':''}" onclick="${hx('setJsMethod('+JSON.stringify(m)+')')}">${esc(m)} <span class="muted">${c}</span></span>`);
+  h+='</div><div class="bar">';
+  h+=`<button class="btn" onclick="copyJsep()">&#128203; Copy URLs</button>`;
+  h+=`<a class="btn" href="/api/export?fmt=jsendpoints" download="js_endpoints.txt" style="text-decoration:none">&#8681; Download .txt</a>`;
+  h+=`<a class="btn" href="/api/export?fmt=jsendpoints_csv" download="js_endpoints.csv" style="text-decoration:none">&#8681; Download .csv</a>`;
+  h+=`<span class="muted">${rows.length} endpoint${rows.length===1?'':'s'} &middot; ${JSLIST.length} unique URL${JSLIST.length===1?'':'s'} &middot; search box filters this list</span></div>`;
+  h+='<p class="hint">API endpoints and paths jsluice found in the site&rsquo;s JavaScript, on in-scope hosts only. <code>EXPR</code> marks a part the code fills in at runtime. Click a URL to copy it. Possible secrets are in the Findings tab (module <code>jsluice</code>).</p>';
+  if(!rows.length){h+='<div class="empty">No endpoints matched.</div>';document.getElementById('view-jsep').innerHTML=h;return;}
+  h+='<table><thead><tr><th>Method</th><th>URL</th><th>Query params</th><th>Body params / headers</th><th>Found in</th></tr></thead><tbody id="jstbody"></tbody></table>';
+  const view=document.getElementById('view-jsep');view.innerHTML=h;
+  chunkRender(document.getElementById('jstbody'),view,rows,e=>
+    `<tr><td class="mono">${esc(e.method||'-')}</td>`
+    +`<td class="mono" style="cursor:pointer;word-break:break-all" title="click to copy" onclick="${hx('copy('+JSON.stringify(e.url)+')')}">${esc(e.url)}</td>`
+    +`<td class="mono">${esc(e.query.join(', '))}</td>`
+    +`<td class="mono">${esc(e.body.join(', '))}${e.headers.length?'<div class="muted">'+esc(e.headers.join('; '))+'</div>':''}</td>`
+    +`<td class="muted" style="word-break:break-all">${e.sources.map(esc).join('<br>')}</td></tr>`);
+}
+
 /* ---------------- SCREENSHOTS ---------------- */
 let shotView=[],shotCur=-1;
 function shotButtons(it){
@@ -3100,7 +3264,7 @@ function renderEmails(){
   document.getElementById('view-emails').innerHTML=h;
 }
 
-function rerender(){if(TAB==='findings')renderFindings();else if(TAB==='assets')renderAssets();else if(TAB==='hosts')renderHosts();else if(TAB==='emails')renderEmails();else if(TAB==='urls')renderUrls();else if(TAB==='shots')renderShots();else if(TAB==='meta')renderMeta();}
+function rerender(){if(TAB==='findings')renderFindings();else if(TAB==='assets')renderAssets();else if(TAB==='hosts')renderHosts();else if(TAB==='emails')renderEmails();else if(TAB==='urls')renderUrls();else if(TAB==='jsep')renderJsep();else if(TAB==='shots')renderShots();else if(TAB==='meta')renderMeta();}
 
 /* only surface a tab when the scan actually produced that kind of data, so an
    empty Emails / URLs / Screenshots / Findings / Assets tab is never shown. */
@@ -3112,6 +3276,7 @@ function tabHasData(tab){
     case 'assets':   return DATA.assets.length>0;
     case 'emails':   return (DATA.emails||[]).length>0;
     case 'urls':     return urlEvents().length>0;
+    case 'jsep':     return (DATA.jsendpoints||[]).length>0;
     case 'shots':    return SHOTS.length>0;
     case 'meta':     return (DATA.findings.length+DATA.assets.length)>0;
     default:         return true;
@@ -3122,17 +3287,20 @@ function applyTabVisibility(){
     b.style.display = tabHasData(b.dataset.tab) ? '' : 'none';});
   const em=document.querySelector('#exMenu a[href*="fmt=emails"]');
   if(em) em.style.display = (DATA.emails||[]).length ? '' : 'none';
+  document.querySelectorAll('#exMenu a[href*="fmt=jsendpoints"]').forEach(a=>
+    a.style.display = (DATA.jsendpoints||[]).length ? '' : 'none');
 }
 function show(tab){selIdx=-1;
   if(!tabHasData(tab))tab='overview';
   TAB=tab;
   document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
-  ['overview','hosts','findings','assets','emails','urls','shots','meta'].forEach(t=>
+  ['overview','hosts','findings','assets','emails','urls','jsep','shots','meta'].forEach(t=>
     document.getElementById('view-'+t).style.display=(t===tab?'':'none'));
   if(tab==='overview')renderOverview();else if(tab==='hosts')renderHosts();
   else if(tab==='findings')renderFindings();else if(tab==='assets')renderAssets();
   else if(tab==='emails')renderEmails();
   else if(tab==='urls')renderUrls();
+  else if(tab==='jsep')renderJsep();
   else if(tab==='shots')renderShots();
   else if(tab==='meta')renderMeta();
 }
@@ -3176,7 +3344,7 @@ Promise.all([
   fetch('/api/findings').then(r=>r.json()),
   fetch('/api/screenshots').then(r=>r.json()).catch(()=>[])
 ]).then(([d,shots])=>{
-  DATA=d;DATA.removed=d.removed||[];DATA.emails=d.emails||[];
+  DATA=d;DATA.removed=d.removed||[];DATA.emails=d.emails||[];DATA.jsendpoints=d.jsendpoints||[];
   SHOTS=shots.map(it=>({...it,status:it.status||'new',src:'/img/'+it.rel.split('/').map(encodeURIComponent).join('/')}));
   SHOTMAP={};SHOTS.forEach(it=>{const h=shotHostOf(it);if(h&&!SHOTMAP[h])SHOTMAP[h]=it;});
   applyTabVisibility();
@@ -3202,6 +3370,7 @@ class Handler(BaseHTTPRequestHandler):
     prev_ids = set()          # ids present in the --compare scan (diff mode)
     removed = []              # events in the previous scan that are gone now
     compare_active = False
+    js_endpoints = []         # jsluice endpoints (JS Endpoints tab)
 
     def log_message(self, fmt, *args):
         sys.stderr.write("  %s - %s\n" % (self.address_string(), fmt % args))
@@ -3258,6 +3427,7 @@ class Handler(BaseHTTPRequestHandler):
                 "findings": [self._client_event(e) for e in self.findings],
                 "assets": [self._client_event(e) for e in self.assets],
                 "emails": collect_emails(self.events),
+                "jsendpoints": self.js_endpoints,
                 "removed": self.removed,
             }
             return self._send(200, json.dumps(payload), ctype="application/json; charset=utf-8")
@@ -3282,7 +3452,7 @@ class Handler(BaseHTTPRequestHandler):
                                   extra={"Content-Disposition": "attachment; filename=bscope-export.json"})
             if fmt in ("xlsx", "excel", "workbook"):
                 body = build_xlsx(self.events, self.findings, self.assets, self.store,
-                                  self.shots, getattr(self, "src_name", ""))
+                                  self.shots, getattr(self, "src_name", ""), self.js_endpoints)
                 return self._send(200, body,
                                   ctype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                   extra={"Content-Disposition": "attachment; filename=bscope-report.xlsx"})
@@ -3290,6 +3460,14 @@ class Handler(BaseHTTPRequestHandler):
                 body = build_csv_export(self.events, self.store)
                 return self._send(200, body, ctype="text/csv; charset=utf-8",
                                   extra={"Content-Disposition": "attachment; filename=bscope-export.csv"})
+            if fmt == "jsendpoints":
+                return self._send(200, build_js_endpoints_txt(self.js_endpoints),
+                                  ctype="text/plain; charset=utf-8",
+                                  extra={"Content-Disposition": "attachment; filename=js_endpoints.txt"})
+            if fmt == "jsendpoints_csv":
+                return self._send(200, build_js_endpoints_csv(self.js_endpoints),
+                                  ctype="text/csv; charset=utf-8",
+                                  extra={"Content-Disposition": "attachment; filename=js_endpoints.csv"})
             if fmt in ("emails", "email", "txt"):
                 body = "\n".join(collect_emails(self.events))
                 if body:
@@ -3439,6 +3617,9 @@ def main():
                     help="triage state JSON (default: <infile>.bscope.json)")
     ap.add_argument("--compare", default="", metavar="PATH",
                     help="a previous BBOT results file; diff mode flags what's NEW since then")
+    ap.add_argument("--jsluice", default=None, metavar="DIR",
+                    help="jsluice results (endpoints.jsonl, secrets.jsonl); default: the "
+                         "'jsluice' folder next to infile, if there is one")
     ap.add_argument("--host", default="127.0.0.1",
                     help="bind address (default 127.0.0.1; 0.0.0.0 to expose on LAN)")
     ap.add_argument("--port", type=int, default=7373, help="port (default 7373)")
@@ -3447,7 +3628,11 @@ def main():
     if not os.path.isfile(args.infile):
         sys.exit("error: no such file: %s" % args.infile)
 
-    events = load_events(args.infile)
+    js_dir = jsluice_dir_for(args.infile) if args.jsluice is None else args.jsluice
+    if js_dir and not os.path.isdir(js_dir):
+        sys.exit("error: --jsluice folder not found: %s" % js_dir)
+    events = load_events(args.infile, jsluice_dir=js_dir)
+    js_endpoints = load_js_endpoints(js_dir)
     if not events:
         sys.stderr.write("warning: no events parsed from %s\n" % args.infile)
     findings = [e for e in events if e["lane"] == "finding"]
@@ -3498,6 +3683,7 @@ def main():
     Handler.prev_ids = prev_ids
     Handler.removed = removed
     Handler.compare_active = compare_active
+    Handler.js_endpoints = js_endpoints
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
@@ -3505,6 +3691,10 @@ def main():
           % (len(events), len(findings), len(assets), args.infile))
     if shots:
         print("          %d screenshots from %s" % (len(shots), shots_root))
+    if js_dir:
+        n_sec = sum(1 for e in events if e.get("module") == "jsluice")
+        print("          jsluice: %d endpoints, %d secrets from %s"
+              % (len(js_endpoints), n_sec, js_dir))
     print("          triage state: %s" % state_path)
     print("serving at http://%s:%d   (Ctrl-C to stop)" % (shown, args.port))
     try:

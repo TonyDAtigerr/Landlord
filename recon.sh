@@ -635,7 +635,6 @@ for line, total in skipped:
     print(f"[*] scope entry {line} has {total} addresses - too large to enumerate "
           f"host-by-host; relying on hostname discovery for it.", file=sys.stderr)
 PY
-SCOPE_IP_COUNT=$(awk 'NF' "$SCOPE_IPS_ALL" | wc -l | tr -d ' ')
 
 # ---------------------------------------------------------------- build seed list
 SEEDS="$OUT/seeds.txt"
@@ -1106,7 +1105,9 @@ if [ -z "$JSLUICE" ]; then
 elif ! have curl; then
   err "[*] curl not found: skipping jsluice (it's needed to download the scripts)."
 else
-  JS_DIR="$OUT/js"
+  # Kept with this run's active output, where bscope picks it up (JS Endpoints
+  # tab, secrets as findings). The js_*.txt files in $OUT are the latest run's.
+  JS_DIR="$ACTIVE_DIR/active_$RUN_ID/jsluice"
   rm -rf "$JS_DIR"; mkdir -p "$JS_DIR/files"
   # In-scope hosts (scope distance 0), from the scan itself.
   jq -r 'select((.scope_distance // 0) == 0) | .host | strings' "$ACTIVE_JSON" 2>/dev/null \
@@ -1133,14 +1134,14 @@ else
   done
   # One jsluice run per file so relative paths resolve against that script's
   # site, and the source shows as the script's URL, not the local file.
-  : > "$JS_DIR/jsluice_urls.jsonl"; : > "$JS_DIR/jsluice_secrets.jsonl"
+  : > "$JS_DIR/jsluice_urls.jsonl"; : > "$JS_DIR/secrets.jsonl"
   while IFS=$'\t' read -r n u; do
     f="$JS_DIR/files/$n.js"; [ -s "$f" ] || continue
     site=$(printf '%s' "$u" | sed -E 's#^(https?://[^/?#]+).*#\1/#')
     "$JSLUICE" urls -u -R "$site" "$f" 2>/dev/null \
       | jq -c --arg s "$u" '.filename = $s' >> "$JS_DIR/jsluice_urls.jsonl" 2>/dev/null
     "$JSLUICE" secrets "$f" 2>/dev/null \
-      | jq -c --arg s "$u" '.filename = $s' >> "$JS_DIR/jsluice_secrets.jsonl" 2>/dev/null
+      | jq -c --arg s "$u" '.filename = $s' >> "$JS_DIR/secrets.jsonl" 2>/dev/null
   done < "$JS_DIR/js_urls.tsv"
   JS_DONE=$(find "$JS_DIR/files" -name '*.js' -size +0 2>/dev/null | wc -l | tr -d ' ')
   # Endpoints on in-scope hosts: plain list for other tools, plus a detailed
@@ -1153,9 +1154,14 @@ else
   { printf 'URL\tMETHOD\tQUERY_PARAMS\tBODY_PARAMS\tFOUND_IN\n'; cat "$JS_DIR/endpoints.tsv"; } \
     > "$OUT/js_endpoints_detailed.tsv"
   rm -f "$JS_DIR/endpoints.tsv"
+  # The same in-scope endpoints as JSON lines, for bscope.
+  jq -nc --rawfile ok "$JS_ENDPOINTS" \
+    '($ok | split("\n") | map(select(length > 0) | {(.): true}) | add // {}) as $s
+     | inputs | select((.url | type) == "string" and $s[.url] == true)' \
+    "$JS_DIR/jsluice_urls.jsonl" > "$JS_DIR/endpoints.jsonl" 2>/dev/null
   JS_SECRETS="$OUT/js_secrets.txt"
   jq -r '"[\(.severity // "info")] \(.kind) in \(.filename): \(.data | tostring)"' \
-    "$JS_DIR/jsluice_secrets.jsonl" 2>/dev/null | sort -u > "$JS_SECRETS"
+    "$JS_DIR/secrets.jsonl" 2>/dev/null | sort -u > "$JS_SECRETS"
   JS_EP_COUNT=$(awk 'NF' "$JS_ENDPOINTS" | wc -l | tr -d ' ')
   JS_SECRET_COUNT=$(awk 'NF' "$JS_SECRETS" | wc -l | tr -d ' ')
   err "[+] jsluice: $JS_DONE script(s) read, $JS_EP_COUNT in-scope endpoint(s) -> $JS_ENDPOINTS"
