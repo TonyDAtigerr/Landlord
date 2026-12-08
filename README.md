@@ -147,6 +147,17 @@ swap on small machines and keeps your scans running after you log out. See
 [Long scans: disconnects and memory](#long-scans-disconnects-and-memory). You
 can also run it yourself: `sudo ./setup_host.sh`.
 
+**Optional: [jsluice](https://github.com/BishopFox/jsluice)**, to pull API
+endpoints and secrets out of the site's JavaScript. It needs Go
+(`sudo apt install golang-go`):
+
+```bash
+go install github.com/BishopFox/jsluice/cmd/jsluice@latest
+```
+
+recon.sh finds it on your `PATH` or in `~/go/bin`. Without it, that step is
+skipped. See [JavaScript endpoints (jsluice)](#javascript-endpoints-jsluice).
+
 ### API keys (do this before your first run)
 
 BBOT runs without keys, but passive discovery finds far more with them, and
@@ -468,6 +479,12 @@ can paste them straight into the next command.
   httpx output. Wayback-only URLs that were never seen live are left out.
 - `urls_detailed.txt`: the same URLs with status code and page title, as
   `URL [status] [title]`.
+- `js_endpoints.txt` (needs [jsluice](#javascript-endpoints-jsluice)): API
+  endpoints and paths found inside the site's JavaScript, on in-scope hosts.
+- `js_endpoints_detailed.tsv`: the same, with HTTP method, query and body
+  parameters, and the script each was found in.
+- `js_secrets.txt`: possible secrets in that JavaScript (API keys, tokens).
+- `js/`: the downloaded scripts and raw jsluice output.
 
 **From seed prep (run without `-d`)**
 - `domains.txt`: the draft seed list to review. An existing `domains.txt` is
@@ -670,6 +687,34 @@ systemd-run --user --scope --quiet -p OOMPolicy=continue -p MemoryHigh=2600M \
 Set `MemoryHigh` to about 70% of your RAM. Don't use `MemoryMax`: it kills the
 scan when it's reached. If systemd answers `Unknown assignment:
 OOMPolicy=continue`, leave that `-p` out.
+
+### JavaScript endpoints (jsluice)
+
+BBOT finds URLs in JavaScript by matching text patterns. jsluice reads the
+code itself, so it also finds API calls made with `fetch()`, `XMLHttpRequest`
+or `$.ajax` (with their method, headers and parameters) and paths built from
+pieces, like `"/api/" + version + "/users"`.
+
+When jsluice is installed, recon.sh runs it after every active scan:
+
+1. It collects the `.js` URLs the scan saw, **on in-scope hosts only**, and
+   downloads them, 8 at a time (30 seconds and 15 MB per file at most). It
+   doesn't follow redirects, so a script that redirects to another host isn't
+   fetched.
+2. It runs jsluice on each script. Relative paths are joined to that script's
+   site, so `/api/users` in `https://app.example.com/main.js` becomes
+   `https://app.example.com/api/users`.
+3. It keeps endpoints on in-scope hosts only. Third-party URLs in the code
+   (analytics, CDNs) are left out, so `js_endpoints.txt` is safe to feed to
+   ffuf, Burp or nuclei.
+
+`EXPR` in a URL marks a part the code fills in at runtime, like an ID. Relative
+paths are joined to the script's site, not the page that loads it. If the site
+serves its app under a subpath, some endpoints may need that path added.
+
+`js_secrets.txt` lists possible secrets with the script they came from. Check
+each one by hand: many are public keys meant for the browser, such as map or
+analytics keys.
 
 ### Cert Spotter looks stuck
 

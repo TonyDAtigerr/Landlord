@@ -83,6 +83,7 @@
 #
 # Needs: bbot (3.x), python3, landlord.py and bscope.py on PATH or beside this
 #        script, plus netaddr + requests + openpyxl for landlord.
+# Optional: jsluice (JavaScript endpoints and secrets after the active scan).
 
 set -o pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -1090,6 +1091,76 @@ jq -r 'select(.type=="HTTP_RESPONSE") | .data | objects
        | "\(.url) [\(.status_code // "")] [\(.title // "" | gsub("[\r\n]+"; " "))]"' \
   "$ACTIVE_JSON" 2>/dev/null | sort -u > "$OUT/urls_detailed.txt"
 err "[+] Live URLs: $(awk 'NF' "$OUT/urls.txt" | wc -l | tr -d ' ') -> $OUT/urls.txt"
+# JavaScript endpoints and secrets (jsluice, if installed). Downloads every
+# in-scope .js file the scan saw and runs jsluice on it: API endpoints built by
+# fetch/XHR/$.ajax calls and string-joined paths, plus secrets. Only in-scope
+# hosts are downloaded from or listed; redirects aren't followed, so a script
+# that redirects off-site isn't fetched.
+JSLUICE=""
+if have jsluice; then JSLUICE=jsluice
+elif [ -x "$HOME/go/bin/jsluice" ]; then JSLUICE="$HOME/go/bin/jsluice"; fi
+JS_ENDPOINTS=""; JS_SECRETS=""
+if [ -z "$JSLUICE" ]; then
+  err "[*] jsluice not installed: skipping JavaScript endpoint extraction."
+  err "    To add it: go install github.com/BishopFox/jsluice/cmd/jsluice@latest"
+elif ! have curl; then
+  err "[*] curl not found: skipping jsluice (it's needed to download the scripts)."
+else
+  JS_DIR="$OUT/js"
+  rm -rf "$JS_DIR"; mkdir -p "$JS_DIR/files"
+  # In-scope hosts (scope distance 0), from the scan itself.
+  jq -r 'select((.scope_distance // 0) == 0) | .host | strings' "$ACTIVE_JSON" 2>/dev/null \
+    | tr 'A-Z' 'a-z' | sort -u > "$JS_DIR/inscope_hosts.txt"
+  # in_scope_urls: keep lines whose first tab field is a URL on an in-scope host.
+  in_scope_urls() {
+    awk -F'\t' 'NR==FNR { ok[$0]=1; next }
+      { h=tolower($1); sub(/^https?:\/\//, "", h); sub(/[\/?#].*$/, "", h)
+        sub(/:[0-9]+$/, "", h); if (h in ok) print }' "$JS_DIR/inscope_hosts.txt" -
+  }
+  jq -r 'select(.type=="URL" or .type=="URL_UNVERIFIED") | .data | strings' "$ACTIVE_JSON" 2>/dev/null \
+    | grep -iE '^https?://[^?#]+\.m?js([?#]|$)' | in_scope_urls | sort -u | head -n 3000 \
+    | awk '{ printf "%d\t%s\n", NR, $0 }' > "$JS_DIR/js_urls.tsv"
+  JS_COUNT=$(awk 'NF' "$JS_DIR/js_urls.tsv" | wc -l | tr -d ' ')
+  err "[*] jsluice: downloading $JS_COUNT in-scope JavaScript file(s)..."
+  # 8 downloads at a time, 30 s and 15 MB per file at most.
+  export JS_FILES="$JS_DIR/files"
+  tr '\t' '\n' < "$JS_DIR/js_urls.tsv" | xargs -d '\n' -n 2 -P 8 sh -c \
+    'curl -sSkf --max-time 30 --max-filesize 15000000 -A "Mozilla/5.0" -o "$JS_FILES/$0.js" "$1" 2>/dev/null || rm -f "$JS_FILES/$0.js"'
+  # Drop HTML error pages served with a 200 at a .js URL.
+  for f in "$JS_DIR/files"/*.js; do
+    [ -f "$f" ] || continue
+    head -c 512 "$f" | tr -d '\r\n\t ' | grep -qiE '^<(!doctype|html|head|body)' && rm -f "$f"
+  done
+  # One jsluice run per file so relative paths resolve against that script's
+  # site, and the source shows as the script's URL, not the local file.
+  : > "$JS_DIR/jsluice_urls.jsonl"; : > "$JS_DIR/jsluice_secrets.jsonl"
+  while IFS=$'\t' read -r n u; do
+    f="$JS_DIR/files/$n.js"; [ -s "$f" ] || continue
+    site=$(printf '%s' "$u" | sed -E 's#^(https?://[^/?#]+).*#\1/#')
+    "$JSLUICE" urls -u -R "$site" "$f" 2>/dev/null \
+      | jq -c --arg s "$u" '.filename = $s' >> "$JS_DIR/jsluice_urls.jsonl" 2>/dev/null
+    "$JSLUICE" secrets "$f" 2>/dev/null \
+      | jq -c --arg s "$u" '.filename = $s' >> "$JS_DIR/jsluice_secrets.jsonl" 2>/dev/null
+  done < "$JS_DIR/js_urls.tsv"
+  JS_DONE=$(find "$JS_DIR/files" -name '*.js' -size +0 2>/dev/null | wc -l | tr -d ' ')
+  # Endpoints on in-scope hosts: plain list for other tools, plus a detailed
+  # list with the HTTP method, parameters and the script each came from.
+  JS_ENDPOINTS="$OUT/js_endpoints.txt"
+  jq -r 'select(.url | test("^https?://")) | [.url, (.method // ""),
+           ((.queryParams // []) | join(",")), ((.bodyParams // []) | join(",")), .filename] | @tsv' \
+    "$JS_DIR/jsluice_urls.jsonl" 2>/dev/null | in_scope_urls | sort -u > "$JS_DIR/endpoints.tsv"
+  cut -f1 "$JS_DIR/endpoints.tsv" | sort -u > "$JS_ENDPOINTS"
+  { printf 'URL\tMETHOD\tQUERY_PARAMS\tBODY_PARAMS\tFOUND_IN\n'; cat "$JS_DIR/endpoints.tsv"; } \
+    > "$OUT/js_endpoints_detailed.tsv"
+  rm -f "$JS_DIR/endpoints.tsv"
+  JS_SECRETS="$OUT/js_secrets.txt"
+  jq -r '"[\(.severity // "info")] \(.kind) in \(.filename): \(.data | tostring)"' \
+    "$JS_DIR/jsluice_secrets.jsonl" 2>/dev/null | sort -u > "$JS_SECRETS"
+  JS_EP_COUNT=$(awk 'NF' "$JS_ENDPOINTS" | wc -l | tr -d ' ')
+  JS_SECRET_COUNT=$(awk 'NF' "$JS_SECRETS" | wc -l | tr -d ' ')
+  err "[+] jsluice: $JS_DONE script(s) read, $JS_EP_COUNT in-scope endpoint(s) -> $JS_ENDPOINTS"
+  [ "$JS_SECRET_COUNT" -gt 0 ] && err "[!] jsluice: $JS_SECRET_COUNT possible secret(s) in JavaScript -> $JS_SECRETS"
+fi
 # The complete in-scope IP list = IPs hostnames resolve to + bare in-scope IPs
 # with no hostname. Only available when the scope-check step ran (not active-only).
 INSCOPE_IPS=""
@@ -1147,6 +1218,8 @@ err "     Targets, 1 per host (Nessus): $ACTIVE_TARGETS"
 err "     Confirmed open ports      : $OUT/open_ports.txt"
 err "     Live URLs (httpx-style)   : $OUT/urls.txt"
 err "     URLs + status + title     : $OUT/urls_detailed.txt"
+[ -n "$JS_ENDPOINTS" ]  && err "     JavaScript endpoints      : $JS_ENDPOINTS (detail: $OUT/js_endpoints_detailed.tsv)"
+[ -n "$JS_SECRETS" ]    && err "     JavaScript secrets        : $JS_SECRETS"
 err "   RAW BBOT OUTPUT:"
 [ "$MODE" != active ]   && err "     Passive                   : $PASSIVE_JSON"
 err "     Active                    : $ACTIVE_JSON"
