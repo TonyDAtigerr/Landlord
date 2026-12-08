@@ -629,7 +629,9 @@ A full run can take hours. recon.sh makes sure it finishes:
     never kills it for going over. If one tool is killed anyway, the rest of the
     scan keeps going. A kill can't reach your shell, tmux or SSH session.
   - Under 8 GB of RAM, BBOT starts slowing down at 70% memory instead of 90%,
-    and nuclei and the screenshot browsers run with less parallelism.
+    and nuclei and the screenshot browsers run with less parallelism. Each
+    nuclei batch may also run for up to 24 hours instead of BBOT's 6, so slow
+    batches finish instead of being cut off with their checks unfinished.
   - **This needs swap.** Without swap, Linux has nowhere to move the memory,
     and the slowdown can't keep up. `setup_host.sh` adds a 4 GB swap file.
 
@@ -661,7 +663,8 @@ To get the same protection when you run BBOT by hand, start it like this:
 ```bash
 systemd-run --user --scope --quiet -p OOMPolicy=continue -p MemoryHigh=2600M \
   bbot ... -c max_mem_percent=70 status_frequency=5 modules.nuclei.concurrency=10 \
-             modules.nuclei.batch_size=50 modules.gowitness.threads=2
+             modules.nuclei.batch_size=50 modules.nuclei.module_timeout=86400 \
+             modules.gowitness.threads=2
 ```
 
 Set `MemoryHigh` to about 70% of your RAM. Don't use `MemoryMax`: it kills the

@@ -328,8 +328,11 @@ BBOT_THROTTLE=()
 if [ "$LOW_MEM" = 1 ] && [ "${NO_TUNING:-0}" != 1 ]; then
   err "[*] Under 8 GB of RAM: BBOT, nuclei and screenshots throttle earlier (slower, but they finish)."
   known_opts max_mem_percent=70 status_frequency=5; BBOT_THROTTLE=("${KNOWN[@]}")
+  # module_timeout: BBOT cancels a nuclei batch after 6 h (21600 s) by default,
+  # and at this lower concurrency a batch can take longer, which silently skips
+  # checks on its URLs. 24 h lets every batch finish but still stops a hung one.
   known_opts modules.http.threads=15 modules.nuclei.concurrency=10 modules.nuclei.batch_size=50 \
-             modules.gowitness.threads=2
+             modules.nuclei.module_timeout=86400 modules.gowitness.threads=2
   ACTIVE_CONFIG+=("${BBOT_THROTTLE[@]}" "${KNOWN[@]}")
 fi
 # --light: skip nuclei's info-severity templates (about a third of them).
