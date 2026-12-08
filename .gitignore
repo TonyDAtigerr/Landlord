@@ -27,6 +27,14 @@ report.html
 report.md
 runs.txt
 bscope.sh
+active_scope.txt
+split_hosts.txt
+trusted_seeds_outside_scope.txt
+urls.txt
+urls_detailed.txt
+js_endpoints.txt
+js_endpoints_detailed.tsv
+js_secrets.txt
 
 # Secrets
 secrets.yml

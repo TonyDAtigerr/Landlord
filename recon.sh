@@ -126,11 +126,12 @@ err() {
 die() { err "[!] $*"; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# locate a helper script: PATH first, then next to this script
+# locate a helper script: PATH first, then next to this script. Sets the array
+# HELPER to the command that runs it (an array, so a path with spaces works).
 find_helper() {
   local name=$1
-  if have "$name"; then echo "$name"; return; fi
-  if [ -f "$SELF_DIR/$name" ]; then echo "python3 $SELF_DIR/$name"; return; fi
+  if have "$name"; then HELPER=("$(command -v "$name")"); return; fi
+  if [ -f "$SELF_DIR/$name" ]; then HELPER=(python3 "$SELF_DIR/$name"); return; fi
   return 1
 }
 
@@ -313,7 +314,9 @@ bbot_knows() {   # bbot_knows KEY=VALUE: does this BBOT install have that option
   case $k in
     modules.*.*)
       mod=${k#modules.}; opt=${mod#*.}; mod=${mod%%.*}
-      f=$(find "$BBOT_PKG/modules" -name "$mod.py" 2>/dev/null | head -1)
+      f="$BBOT_PKG/modules/$mod.py"
+      [ -f "$f" ] || f=$(find "$BBOT_PKG/modules" -name "$mod.py" -not -path '*/output/*' \
+                           -not -path '*/internal/*' 2>/dev/null | head -1)
       [ -n "$f" ] && grep -qw "$opt" "$f" ;;
     *) grep -qE "^[[:space:]]*${k##*.}:" "$BBOT_PKG/defaults.yml" 2>/dev/null ;;
   esac
@@ -354,7 +357,8 @@ if [ -n "$SECRETS" ]; then
   if grep -q '^config:' "$SECRETS"; then
     SECRETS_PRESET=("$SECRETS")
   else
-    SECRETS_TMP=$(umask 077; mktemp "${TMPDIR:-/tmp}/recon_secrets.XXXXXX")       || die "Could not create a temp file for --secrets."
+    SECRETS_TMP=$(umask 077; mktemp "${TMPDIR:-/tmp}/recon_secrets.XXXXXX") \
+      || die "Could not create a temp file for --secrets."
     trap 'rm -f "$SECRETS_TMP"' EXIT
     { echo "config:"; grep -v '^---' "$SECRETS" | sed 's/^/  /'; } > "$SECRETS_TMP"
     # BBOT recognizes preset files by extension
@@ -384,7 +388,8 @@ if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
   err "    sslcert connects to the scope IPs on TLS ports to read certificates."
 
   HN_IPS="$PREP/hostnames_ips.txt"
-  run_bbot -t "$SCOPE" -m sslcert shodan_idb viewdns rapiddns hackertarget        ${SECRETS_PRESET[@]:+-p "${SECRETS_PRESET[@]}"} \
+  run_bbot -t "$SCOPE" -m sslcert shodan_idb viewdns rapiddns hackertarget \
+       ${SECRETS_PRESET[@]:+-p "${SECRETS_PRESET[@]}"} \
        --brief --event-types DNS_NAME IP_ADDRESS -y \
     | sort -u > "$HN_IPS" \
     || die "Seed-prep BBOT scan failed."
@@ -399,6 +404,7 @@ if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
   IN_IPS="$PREP/seed_inscope_ips.txt"
   AFF_HOSTS="$PREP/affiliate_hostnames.txt"
   AFF_IPS="$PREP/affiliate_ips.txt"
+  : > "$IN_HOSTS"; : > "$IN_IPS"; : > "$AFF_HOSTS"; : > "$AFF_IPS"   # no stale entries from a rerun
   awk -F'\t' -v ih="$IN_HOSTS" -v ii="$IN_IPS" -v ah="$AFF_HOSTS" -v ai="$AFF_IPS" '
     NF < 2 { next }
     {
@@ -507,8 +513,10 @@ if [ "${#SEEDS_IN[@]}" -eq 0 ]; then
   exit 0
 fi
 
-LANDLORD=$(find_helper landlord.py) || die "landlord.py not found on PATH or in $SELF_DIR"
-BSCOPE=$(find_helper bscope.py) || die "bscope.py not found on PATH or in $SELF_DIR"
+find_helper landlord.py || die "landlord.py not found on PATH or in $SELF_DIR"
+LANDLORD=("${HELPER[@]}")
+find_helper bscope.py || die "bscope.py not found on PATH or in $SELF_DIR"
+BSCOPE=("${HELPER[@]}")
 
 # ---------------------------------------------------------------- scan mode
 # Explicit flags win. Otherwise ask on an interactive terminal; fall back to the
@@ -533,6 +541,12 @@ if [ -z "$MODE" ]; then
   else
     MODE=both
   fi
+fi
+# The active scan needs a "y" at its prompt (or -y). Without a terminal (cron,
+# nohup, ssh host cmd) that can't happen, so say so now rather than after the
+# passive scan has run for hours.
+if [ "$MODE" != passive ] && [ "$YES" != 1 ] && ! { : </dev/tty; } 2>/dev/null; then
+  die "No terminal to confirm the active scan. Re-run with -y, or with --passive-only."
 fi
 # keep the legacy flag in sync for any downstream check
 [ "$MODE" = passive ] && PASSIVE_ONLY=1
@@ -572,7 +586,7 @@ cat > "$OUT/bscope.sh" <<EOF
 #   ./bscope.sh passive           newest passive scan (DeHashed credentials)
 # Anything after that goes to bscope.py, e.g. --port 8080 or --compare FILE.
 # Your triage is saved next to each output.json, so it's all still there.
-BSCOPE="$BSCOPE"
+BSCOPE=($(printf '%q ' "${BSCOPE[@]}"))
 PORT=$BSCOPE_PORT
 EOF
 cat >> "$OUT/bscope.sh" <<'EOF'
@@ -594,8 +608,7 @@ for d in "$DIR/gowitness/screenshots" "$DIR/gowitness"; do
   [ -d "$d" ] && { SHOTS=(--shots "$d"); break; }
 done
 echo "[*] Opening $DIR/output.json on http://127.0.0.1:$PORT (Ctrl-C to stop)" >&2
-# shellcheck disable=SC2086
-exec $BSCOPE "$DIR/output.json" "${SHOTS[@]}" --port "$PORT" "$@"
+exec "${BSCOPE[@]}" "$DIR/output.json" "${SHOTS[@]}" --port "$PORT" "$@"
 EOF
 chmod +x "$OUT/bscope.sh"
 # How to call it in messages: ./bscope.sh here, or <dir>/bscope.sh with -o.
@@ -638,17 +651,19 @@ PY
 
 # ---------------------------------------------------------------- build seed list
 SEEDS="$OUT/seeds.txt"
-: > "$SEEDS"
+# Collect into a temp file first: -d may name seeds.txt itself (after you edit
+# it), and emptying it up front would wipe the list being read.
 for item in "${SEEDS_IN[@]}"; do
   if [ -f "$item" ]; then
-    cat "$item" >> "$SEEDS"
+    cat "$item"; echo
   else
-    echo "$item" >> "$SEEDS"
+    echo "$item"
   fi
-done
+done > "$SEEDS.new"
 # tidy: strip comments/blanks/whitespace, lowercase, dedupe
-sed 's/#.*//; s/[[:space:]]//g' "$SEEDS" | tr 'A-Z' 'a-z' | awk 'NF && !seen[$0]++' > "$SEEDS.tmp" \
+sed 's/#.*//; s/[[:space:]]//g' "$SEEDS.new" | tr 'A-Z' 'a-z' | awk 'NF && !seen[$0]++' > "$SEEDS.tmp" \
   && mv "$SEEDS.tmp" "$SEEDS"
+rm -f "$SEEDS.new"
 SEED_COUNT=$(wc -l < "$SEEDS" | tr -d ' ')
 [ "$SEED_COUNT" -gt 0 ] || die "No valid seed domains after cleanup."
 
@@ -708,7 +723,7 @@ err "### STEP 2/4  Scope verification (landlord.py)"
 LAND_JSON="$OUT/scope_check.json"
 LAND_XLSX="$OUT/scope_report.xlsx"
 # shellcheck disable=SC2086
-$LANDLORD "$ALL_HOSTS" "$SCOPE" $LAND_GCP \
+"${LANDLORD[@]}" "$ALL_HOSTS" "$SCOPE" $LAND_GCP \
   --json "$LAND_JSON" --xlsx "$LAND_XLSX" \
   "${LAND_CLIENT[@]}" "${LAND_ASSESSOR[@]}" \
   || die "landlord.py failed."
@@ -1065,9 +1080,14 @@ if [ "$MODE" = active ]; then
 else
   SCAN_SCOPE_T="$ACTIVE_TARGETS"
 fi
-# shellcheck disable=SC2086
+# -p / -m only when there's something to pass: an empty --active-preset or
+# --active-modules would otherwise leave a bare flag that BBOT rejects.
+read -ra _presets <<< "$ACTIVE_PRESETS"; read -ra _modules <<< "$ACTIVE_MODULES"
+_presets+=("${SECRETS_PRESET[@]}")
+P_ARGS=(); [ ${#_presets[@]} -gt 0 ] && P_ARGS=(-p "${_presets[@]}")
+M_ARGS=(); [ ${#_modules[@]} -gt 0 ] && M_ARGS=(-m "${_modules[@]}")
 run_bbot -t "$SCAN_SCOPE_T" -s "$ACTIVE_TARGETS" \
-     -p $ACTIVE_PRESETS "${SECRETS_PRESET[@]}" -m $ACTIVE_MODULES \
+     "${P_ARGS[@]}" "${M_ARGS[@]}" \
      ${ACTIVE_CONFIG:+-c "${ACTIVE_CONFIG[@]}"} \
      --strict-scope \
      -n "active_$RUN_ID" -o "$ACTIVE_DIR" -y \
@@ -1125,7 +1145,7 @@ else
   err "[*] jsluice: downloading $JS_COUNT in-scope JavaScript file(s)..."
   # 8 downloads at a time, 30 s and 15 MB per file at most.
   export JS_FILES="$JS_DIR/files"
-  tr '\t' '\n' < "$JS_DIR/js_urls.tsv" | xargs -d '\n' -n 2 -P 8 sh -c \
+  tr '\t' '\n' < "$JS_DIR/js_urls.tsv" | xargs -r -d '\n' -n 2 -P 8 sh -c \
     'curl -sSkf --max-time 30 --max-filesize 15000000 -A "Mozilla/5.0" -o "$JS_FILES/$0.js" "$1" 2>/dev/null || rm -f "$JS_FILES/$0.js"'
   # Drop HTML error pages served with a 200 at a .js URL.
   for f in "$JS_DIR/files"/*.js; do
@@ -1173,8 +1193,7 @@ INSCOPE_IPS=""
 if [ "$MODE" != active ]; then
   INSCOPE_IPS="$OUT/inscope_ips.txt"
   cat "$INSCOPE_IPS_WITH_HOST" "$NOHOST_IPS" \
-    | awk 'NF' | sort -u -t. -k1,1n -k2,2n -k3,3n -k4,4n > "$INSCOPE_IPS" 2>/dev/null \
-    || cat "$INSCOPE_IPS_WITH_HOST" "$NOHOST_IPS" | awk 'NF' | sort -u > "$INSCOPE_IPS"
+    | awk 'NF' | sort -u | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n > "$INSCOPE_IPS"
   err "[+] Scan-ready in-scope IPs (for Nessus/nmap) -> $INSCOPE_IPS"
   err "    ($(awk 'NF' "$INSCOPE_IPS_WITH_HOST" | wc -l | tr -d ' ') with a hostname, $NOHOST_COUNT without)"
 fi
@@ -1242,5 +1261,7 @@ fi
 
 err ""
 err "[*] Launching bscope triage dashboard (Ctrl-C to stop, $RELAUNCH to reopen)..."
-# shellcheck disable=SC2086
-exec $BSCOPE "$ACTIVE_JSON" "${SHOTS_ARG[@]}" --port "$BSCOPE_PORT"
+# exec replaces this shell, so the EXIT trap won't run: remove the temp
+# --secrets file (API keys) now. BBOT is done with it.
+[ -n "${SECRETS_TMP:-}" ] && rm -f "$SECRETS_TMP"
+exec "${BSCOPE[@]}" "$ACTIVE_JSON" "${SHOTS_ARG[@]}" --port "$BSCOPE_PORT"

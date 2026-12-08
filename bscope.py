@@ -39,6 +39,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import threading
 import time
@@ -743,6 +744,23 @@ def _console_reflect(web, param):
             "between tags => HTML XSS');})") % json.dumps(url)
 
 
+_URL_UNSAFE = re.compile(r"""['"`<>\\\s]""")
+
+
+def _url_arg(u):
+    """A URL for a copy-paste command, wrapped in '...': percent-encode the
+    characters that could break out of the quotes (or an HTML attribute) so a
+    hostile URL like http://x/a'$(id)'b can't run anything when pasted. The
+    URL still points at the same resource."""
+    return _URL_UNSAFE.sub(lambda m: "%%%02X" % ord(m.group(0)), u or "")
+
+
+def _sh(v):
+    """A bare shell word: left alone when it's a plain host/id, else quoted."""
+    v = str(v or "")
+    return v if re.match(r"^[A-Za-z0-9._:@%+=/\[\]-]+$", v) else shlex.quote(v)
+
+
 def suggest_commands(ev):
     """Build copy-paste commands tailored to what the finding actually is:
     a targeted verification for known finding types (nuclei template re-run,
@@ -750,9 +768,13 @@ def suggest_commands(ev):
     generic recon as context. Falls back to recon when nothing specific fits."""
     cmds = []
     host, url, port, scheme = ev["host"], ev["url"], ev["port"], ev["scheme"]
+    # Everything here comes from the scanned target, so it's untrusted: URLs are
+    # made quote-safe and bare words shell-quoted before going into a command.
+    url = _url_arg(url)
+    raw_host, host = host, _sh(host)
     typ = ev.get("type", "")
     # a concrete web target: a real URL, else a scheme+host we actually saw
-    web = url or (("%s://%s" % (scheme, host)) if (scheme and host) else "")
+    web = url or (_url_arg("%s://%s" % (scheme, raw_host)) if (scheme and raw_host) else "")
     webroot = web.rstrip("/") if web else ""
     t = ((ev.get("title", "") or "") + " " + (ev.get("text", "") or "")).lower()
     targeted = False
@@ -768,12 +790,13 @@ def suggest_commands(ev):
         m = re.search(r"%s:\s*\[([^\]]+)\]" % re.escape(key), ev.get("desc", "") or "", re.I)
         return m.group(1).strip() if m else ""
     param = field("Name") if _mod(ev, "hunt", "reflected_parameters") or "parameter" in t else ""
+    param = re.sub(r"[^A-Za-z0-9_.\[\]-]", "", param)   # a parameter name, nothing that can escape quotes
     categories = field("Categories").lower()
 
     if _mod(ev, "nuclei"):
         tid = _nuclei_template_id(ev)
         if tid and web:
-            add("Re-run this template", "nuclei -id %s -u '%s' -debug" % (tid, web))
+            add("Re-run this template", "nuclei -id %s -u '%s' -debug" % (_sh(tid), web))
             targeted = True
     if _mod(ev, "baddns") or _has(ev, "takeover", "dangling", "unclaimed", "can be taken over"):
         if host:
@@ -792,13 +815,13 @@ def suggest_commands(ev):
         except Exception:
             bhost = ""
         if "amazonaws.com" in bhost or bhost.startswith("s3") or ".s3" in bhost:
-            bucket = bhost.split(".s3")[0] if ".s3" in bhost else (host or bhost)
-            add("List bucket (S3)", "aws s3 ls s3://%s --no-sign-request" % bucket)
+            bucket = bhost.split(".s3")[0] if ".s3" in bhost else (raw_host or bhost)
+            add("List bucket (S3)", "aws s3 ls %s --no-sign-request" % _sh("s3://" + bucket))
         elif "blob.core.windows.net" in bhost:
             add("List container (Azure)", "curl -s '%s?restype=container&comp=list'" % burl)
         elif "storage.googleapis.com" in bhost or ".storage." in bhost:
             bucket = bhost.split(".storage")[0] if ".storage" in bhost else bhost
-            add("List bucket (GCS)", "gsutil ls -r gs://%s" % bucket)
+            add("List bucket (GCS)", "gsutil ls -r %s" % _sh("gs://" + bucket))
         elif burl:
             add("List bucket contents", "curl -s '%s'" % burl)
         targeted = True
@@ -878,7 +901,7 @@ def suggest_commands(ev):
                     _console_js_lib(lib, ver), "console")
             if jsurl:
                 add("Manual: read the version from the library source",
-                    "curl -s '%s' | head -c 400" % jsurl)
+                    "curl -s '%s' | head -c 400" % _url_arg(jsurl))
             add("Re-check JS libraries", "nuclei -tags tech,javascript,cve -u '%s'" % web)
             targeted = True
     if _mod(ev, "excavate") or "verbose error" in t or "error message" in t:
@@ -933,7 +956,7 @@ def suggest_commands(ev):
         add("Quick web check", "httpx -u %s -sc -title -tech-detect" % host)
 
     if host:
-        add("Screenshot", "gowitness single https://%s" % host)
+        add("Screenshot", "gowitness single %s" % _sh("https://" + raw_host))
 
     return cmds[:7]
 
@@ -1124,6 +1147,9 @@ def _normalize(type_, data, module, tags, ip="", resolved=None):
     return ev
 
 
+_SKIPPED = [0]          # records that couldn't be parsed (reported by load_events)
+
+
 def parse_ndjson(path):
     events = []
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1155,12 +1181,21 @@ def parse_ndjson(path):
         # came up empty. Prefer data_json, fall back to data.
         data = r.get("data_json")
         if data is None:
-            data = r.get("data", "")
-        ev = _normalize(
-            r.get("type", "UNKNOWN"), data,
-            r.get("module", ""), r.get("tags", []),
-            ip=(rh[0] if rh else ""), resolved=rh,
-        )
+            data = r.get("data")
+        if data is None:
+            data = ""
+        tags = r.get("tags")
+        tags = tags if isinstance(tags, list) else ([tags] if isinstance(tags, str) and tags else [])
+        try:
+            ev = _normalize(
+                str(r.get("type") or "UNKNOWN"), data,
+                str(r.get("module") or ""), [str(t) for t in tags],
+                ip=(str(rh[0]) if rh else ""), resolved=[str(x) for x in rh],
+            )
+        except Exception:
+            # one odd record (wrong field types) must not stop the whole load
+            _SKIPPED[0] += 1
+            continue
         ev["raw"] = r                      # keep the full BBOT record for the Metadata tab
         events.append(ev)
     return events
@@ -1184,7 +1219,11 @@ def parse_csv(path):
             ip = (row.get("IP Address") or "").strip()
             tags_raw = (row.get("Event Tags") or row.get("tags") or "").strip()
             tags = [t for t in re.split(r"[,\s]+", tags_raw) if t]
-            ev = _normalize(type_, data, module, tags, ip=ip)
+            try:
+                ev = _normalize(type_, data, module, tags, ip=ip)
+            except Exception:
+                _SKIPPED[0] += 1
+                continue
             ev["raw"] = dict(row)          # keep the original row for the Metadata tab
             events.append(ev)
     return events
@@ -1261,10 +1300,18 @@ def _read_events(path):
 def load_events(path, jsluice_dir=None):
     """Parse a BBOT results file. jsluice secrets saved next to it (see
     jsluice_dir_for) are added as findings; pass jsluice_dir="" to skip them."""
+    _SKIPPED[0] = 0
     events = _read_events(path)
     jd = jsluice_dir_for(path) if jsluice_dir is None else jsluice_dir
     if jd:
-        events += [_js_secret_event(r) for r in _read_jsonl(os.path.join(jd, "secrets.jsonl"))]
+        for r in _read_jsonl(os.path.join(jd, "secrets.jsonl")):
+            try:
+                events.append(_js_secret_event(r))
+            except Exception:
+                _SKIPPED[0] += 1
+    if _SKIPPED[0]:
+        sys.stderr.write("warning: skipped %d record(s) in %s that couldn't be parsed\n"
+                         % (_SKIPPED[0], path))
     return dedupe_events(attach_display_hosts(events))
 
 
@@ -1361,13 +1408,20 @@ def load_js_endpoints(jd):
     return sorted(merged.values(), key=lambda e: (e["url"], e["method"]))
 
 
+def _csv_cell(v):
+    """Neutralize spreadsheet formulas: scan data and notes are untrusted, and
+    a cell starting with = + - @ would run as a formula in Excel."""
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
 def build_js_endpoints_csv(eps):
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["URL", "Method", "Query params", "Body params", "Headers", "Found in"])
     for e in eps:
-        w.writerow([e["url"], e["method"], ", ".join(e["query"]), ", ".join(e["body"]),
-                    "; ".join(e["headers"]), " ".join(e["sources"])])
+        w.writerow([_csv_cell(x) for x in (e["url"], e["method"], ", ".join(e["query"]),
+                    ", ".join(e["body"]), "; ".join(e["headers"]), " ".join(e["sources"]))])
     return buf.getvalue()
 
 
@@ -1552,6 +1606,8 @@ class Store:
                     self.data = json.load(f)
             except Exception:
                 self.data = {}
+            if not isinstance(self.data, dict):
+                self.data = {}
 
     def get(self, fid):
         rec = self.data.get(fid, {"status": "new", "notes": "", "updated": ""})
@@ -1565,7 +1621,8 @@ class Store:
             if status is not None and status in allowed:
                 cur["status"] = status
             if notes is not None:
-                cur["notes"] = notes
+                # drop anything that can't be written as UTF-8 (lone surrogates)
+                cur["notes"] = str(notes).encode("utf-8", "replace").decode("utf-8")
             cur["updated"] = datetime.now().isoformat(timespec="seconds")
             self.data[fid] = cur
             self._flush()
@@ -1594,7 +1651,9 @@ class Store:
     def _flush(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2, ensure_ascii=False)
+            # ensure_ascii: any odd character is written as an escape, so one bad
+            # value can never make every later save fail
+            json.dump(self.data, f, indent=2, ensure_ascii=True)
         os.replace(tmp, self.path)
 
 
@@ -1875,10 +1934,11 @@ def build_csv_export(events, store):
                 "status", "notes", "updated"])
     for ev in events:
         st = store.get(ev["id"])
-        w.writerow([ev["id"], ev["lane"], ev["type"], ev["priority"], ev["severity"] or "",
+        w.writerow([_csv_cell(x) for x in (
+                    ev["id"], ev["lane"], ev["type"], ev["priority"], ev["severity"] or "",
                     ev["title"], _target_of(ev), ev["host"], ev["url"], ev["port"] or "",
                     ev["module"], " ".join(ev["tags"]), " ".join(ev["juicy"]),
-                    st["status"], st["notes"], st["updated"]])
+                    st["status"], st["notes"], st["updated"])])
     return buf.getvalue()
 
 
@@ -1943,11 +2003,16 @@ def _xl_col(n):
     return s
 
 
+_XML_ILLEGAL = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
 def _xl_text(v):
     if v is None:
         return ""
     s = str(v)
-    s = "".join(c for c in s if c in "\t\n\r" or ord(c) >= 32)
+    # XML 1.0 allows only these; anything else (control chars, U+FFFE/FFFF,
+    # lone surrogates) makes Excel refuse the whole workbook
+    s = _XML_ILLEGAL.sub("", s)
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
@@ -2639,7 +2704,7 @@ function renderHosts(){
       hc.forEach(c=>h+=`<div class="cmd"><code>${esc(c[1])}</code><button class="copy" onclick="${hx('copy('+JSON.stringify(c[1])+')')}">copy</button></div>`);
       h+='</details>';}
     if(s.ports.length){h+='<div class="sec"><h4>Open ports</h4>';
-      s.ports.sort((a,b)=>a.port-b.port).forEach(ev=>h+=`<div class="row mono"><span class="tgt" onclick="${hx('copy('+JSON.stringify(s.host+':'+ev.port)+')')}">${s.host}:${ev.port}</span> <span class="muted">${esc(ev.tags.join(' '))}</span></div>`);
+      s.ports.sort((a,b)=>a.port-b.port).forEach(ev=>h+=`<div class="row mono"><span class="tgt" onclick="${hx('copy('+JSON.stringify(s.host+':'+ev.port)+')')}">${esc(s.host)}:${ev.port}</span> <span class="muted">${esc(ev.tags.join(' '))}</span></div>`);
       h+='</div>';}
     if(s.urls.length){h+='<div class="sec"><h4>URLs</h4>';
       s.urls.slice(0,40).forEach(ev=>h+=`<div class="row mono"><span class="tgt" onclick="${hx('copy('+JSON.stringify(ev.url||ev.data_str)+')')}">${esc(ev.url||ev.data_str)}</span></div>`);
@@ -2658,24 +2723,26 @@ function jumpHost(host){document.getElementById('search').value=host;show('findi
    host - not one command per finding/URL, which previously produced hundreds.
    Per-finding verification commands still live on each finding card. */
 const HOST_CMD_ROOT_LIMIT=8;
+// shell-quote a value for a copy-paste command (scan data is untrusted)
+function shq(v){v=String(v==null?'':v);return /^[A-Za-z0-9._:@%+=\/\[\]-]+$/.test(v)?v:"'"+v.replace(/'/g,"'\\''")+"'";}
 function hostCommands(s){
   const out=[],seen=new Set();
   const add=(label,cmd)=>{if(cmd&&!seen.has(cmd)){seen.add(cmd);out.push([label,cmd]);}};
   const ports=[...new Set(s.ports.map(p=>p.port).filter(Boolean))].sort((a,b)=>a-b);
-  if(ports.length)add('Service scan (all ports)','nmap -sCV -p'+ports.join(',')+' '+s.host);
-  else add('Port scan','nmap -sCV --top-ports 1000 '+s.host);
+  if(ports.length)add('Service scan (all ports)','nmap -sCV -p'+ports.join(',')+' '+shq(s.host));
+  else add('Port scan','nmap -sCV --top-ports 1000 '+shq(s.host));
   // distinct web roots on this host, from its urls/findings
   const roots=[];const rseen=new Set();
   [...s.urls,...s.findings,...s.tech].forEach(ev=>{const u=ev.url||ev.data_str||'';
     try{const p=new URL(u);const r=p.protocol+'//'+p.host;if(!rseen.has(r)){rseen.add(r);roots.push(r);}}catch(e){}});
   roots.slice(0,HOST_CMD_ROOT_LIMIT).forEach(r=>{
-    add('Headers',"curl -sSIk '"+r+"'");
-    add('Fingerprint',"httpx -u '"+r+"' -sc -title -tech-detect -server");
-    add('Nuclei',"nuclei -u '"+r+"'");
-    add('Content discovery',"ffuf -u '"+r+"/FUZZ' -w /usr/share/seclists/Discovery/Web-Content/common.txt");
+    add('Headers','curl -sSIk '+shq(r));
+    add('Fingerprint','httpx -u '+shq(r)+' -sc -title -tech-detect -server');
+    add('Nuclei','nuclei -u '+shq(r));
+    add('Content discovery','ffuf -u '+shq(r+'/FUZZ')+' -w /usr/share/seclists/Discovery/Web-Content/common.txt');
   });
   if(roots.length>HOST_CMD_ROOT_LIMIT)add('More web roots',"# "+(roots.length-HOST_CMD_ROOT_LIMIT)+" more web root(s) on this host - see the URLs tab");
-  add('Screenshot','gowitness single https://'+s.host);
+  add('Screenshot','gowitness single '+shq('https://'+s.host));
   return out;
 }
 function copyAllHost(host){const hc=HOSTCMDS[host]||[];if(!hc.length)return;
@@ -2912,7 +2979,7 @@ function renderAssets(){
   const types={};DATA.assets.forEach(ev=>types[ev.type]=(types[ev.type]||0)+1);
   let h='<div class="bar"><span class="chip '+(typeFilter?'':'on')+'" onclick="setType(\'\')">all</span>';
   Object.entries(types).sort((a,b)=>b[1]-a[1]).forEach(([t,c])=>
-    h+=`<span class="chip ${typeFilter===t?'on':''}" onclick="setType('${t}')">${esc(t)} <span class="muted">${c}</span></span>`);
+    h+=`<span class="chip ${typeFilter===t?'on':''}" onclick="${hx('setType('+JSON.stringify(t)+')')}">${esc(t)} <span class="muted">${c}</span></span>`);
   h+='</div><div class="bar">';
   h+=`<span class="chip ${juicyOnly?'on':''}" style="${juicyOnly?'background:#ffc93c':''}" onclick="toggleJuicy()">&#9733; juicy only</span>`;
   if(COMPARE)h+=`<span class="chip ${newOnly?'on':''}" style="${newOnly?'background:#38c172':''}" onclick="toggleNew()">new only</span>`;
@@ -3193,7 +3260,7 @@ function renderMeta(){
   let h='<div class="bar"><span class="muted">'+META.length+' events'+(s?(' &middot; '+list.length+' shown'):'')+'</span>';
   h+='<a class="chip" href="/api/export?fmt=json" target="_blank" style="text-decoration:none">&#11015; full JSON</a></div>';
   h+='<div class="bar">';Object.entries(byType).sort((a,b)=>b[1]-a[1]).forEach(([t,c])=>
-    h+=`<span class="chip" onclick="setSearch('${t}')">${esc(t)} <span class="muted">${c}</span></span>`);
+    h+=`<span class="chip" onclick="${hx('setSearch('+JSON.stringify(t)+')')}">${esc(t)} <span class="muted">${c}</span></span>`);
   h+='</div>';
   h+='<p class="muted" style="margin:-4px 0 10px">Every field BBOT captured for each event, after dedupe. Click a row to expand the full raw record.</p>';
   if(!list.length){h+='<div class="empty">No events matched.</div>';el.innerHTML=h;return;}
@@ -3253,7 +3320,7 @@ function renderEmails(){
   h+='<p class="muted" style="margin:-4px 0 10px">Deduplicated addresses. Export the .txt and feed it into user-enumeration tools &mdash; o365spray (with <span class="kbd">--enum-module</span>), onedrive_user_enum, &hellip;</p>';
   const byDom={};all.forEach(e=>{const d=(e.split('@')[1]||'?');byDom[d]=(byDom[d]||0)+1;});
   h+='<div class="bar">';Object.entries(byDom).sort((a,b)=>b[1]-a[1]).forEach(([d,c])=>
-    h+=`<span class="chip" onclick="setSearch('@${d}')">${esc(d)} <span class="muted">${c}</span></span>`);
+    h+=`<span class="chip" onclick="${hx('setSearch('+JSON.stringify('@'+d)+')')}">${esc(d)} <span class="muted">${c}</span></span>`);
   h+='</div>';
   h+=emailCmdBlock(Object.keys(byDom).filter(d=>d&&d!=='?').sort());
   if(!list.length){h+='<div class="empty">No emails matched.</div>';document.getElementById('view-emails').innerHTML=h;return;}
@@ -3377,7 +3444,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="text/html; charset=utf-8", extra=None):
         if isinstance(body, str):
-            body = body.encode("utf-8")
+            body = body.encode("utf-8", "replace")
         headers = dict(extra or {})
         # gzip text/JSON payloads when the client accepts it and it's worth it.
         # Big wins on the one-shot /api/findings + /api/raw loads and the page
@@ -3411,7 +3478,37 @@ class Handler(BaseHTTPRequestHandler):
         d["is_new"] = self.compare_active and ev["id"] not in self.prev_ids
         return d
 
+    # ---- request origin checks ----
+    # The dashboard is a local web app. Without these, any page open in the
+    # tester's browser could POST to it (change triage, write files) and a
+    # DNS-rebinding page could read the scan data. Host must be how the server
+    # is actually reached; state-changing requests must be same-origin JSON.
+    allowed_hosts = set()     # filled in main(); empty = don't check (LAN bind)
+
+    def _host_ok(self):
+        if not self.allowed_hosts:
+            return True
+        return (self.headers.get("Host") or "").strip().lower() in self.allowed_hosts
+
+    def _post_ok(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin != "null":
+            try:
+                onet = urllib.parse.urlparse(origin).netloc.lower()
+            except ValueError:
+                return False
+            if onet != (self.headers.get("Host") or "").strip().lower():
+                return False
+        elif origin == "null":
+            return False
+        return True
+
     def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden host", ctype="text/plain; charset=utf-8")
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/index.html"):
             cfg = json.dumps({"sevColor": SEV_COLOR, "sevRank": SEV_RANK,
@@ -3489,6 +3586,8 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
+        if not self._host_ok() or not self._post_ok():
+            return self._send(403, "forbidden", ctype="text/plain; charset=utf-8")
         path = urllib.parse.urlparse(self.path).path
         if path not in ("/api/triage", "/api/shot_triage",
                         "/api/evidence", "/api/evidence_delete"):
@@ -3497,6 +3596,10 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
+            return self._send(400, "bad request", ctype="text/plain; charset=utf-8")
+        if not isinstance(body, dict) or not all(
+                isinstance(body.get(k), str) for k in ("id", "rel", "status", "notes", "name", "data")
+                if body.get(k) is not None):
             return self._send(400, "bad request", ctype="text/plain; charset=utf-8")
 
         if path == "/api/shot_triage":
@@ -3684,6 +3787,13 @@ def main():
     Handler.removed = removed
     Handler.compare_active = compare_active
     Handler.js_endpoints = js_endpoints
+    if args.host in ("0.0.0.0", "::", ""):
+        Handler.allowed_hosts = set()     # exposed on the LAN on purpose: any name/IP
+    else:
+        hp = [args.host, "127.0.0.1", "localhost", "[::1]"]
+        Handler.allowed_hosts = {("%s:%d" % (h, args.port)).lower() for h in hp}
+        if args.port == 80:
+            Handler.allowed_hosts |= {h.lower() for h in hp}
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host

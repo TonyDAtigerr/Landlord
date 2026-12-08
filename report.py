@@ -33,6 +33,7 @@ import argparse
 import html
 import json
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -93,7 +94,8 @@ def load_state(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -223,16 +225,38 @@ def render_html(rows, client, assessor):
 
 
 # ------------------------------------------------------------------ Markdown out
+def md_text(s):
+    """Scanned text (titles, descriptions) is untrusted: escape HTML so a
+    Markdown-to-HTML step can't run it, and flatten newlines so it can't start
+    a fake heading or list item in the report."""
+    return html.escape(" ".join(str(s or "").split()), quote=False)
+
+
+def md_code(s):
+    """An inline code span that survives backticks inside the value."""
+    s = " ".join(str(s or "").split())
+    longest = max((len(m) for m in re.findall(r"`+", s)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if s.startswith("`") or s.endswith("`") else ""
+    return "%s%s%s%s%s" % (fence, pad, s, pad, fence)
+
+
+def md_notes(s):
+    """Assessor notes keep their line breaks, as <br> inside the list item."""
+    lines = [html.escape(ln.strip(), quote=False) for ln in str(s or "").splitlines()]
+    return "<br>".join(ln for ln in lines if ln)
+
+
 def render_md(rows, client, assessor):
     now = datetime.now().strftime("%B %d, %Y")
     out = ["# External Assessment Findings", ""]
     sub = []
     if client:
-        sub.append("Prepared for **%s**" % client)
+        sub.append("Prepared for **%s**" % md_text(client))
     if assessor:
-        sub.append("by %s" % assessor)
+        sub.append("by %s" % md_text(assessor))
     sub.append(now)
-    out.append(" &middot; ".join(sub) if False else " | ".join(sub))
+    out.append(" | ".join(sub))
     out.append("")
     if not rows:
         out.append("_No findings matched the selected statuses. Triage findings in bscope "
@@ -257,13 +281,14 @@ def render_md(rows, client, assessor):
             out.append("")
             out.append("## %s" % cur.upper())
         out.append("")
-        out.append("### %s  _(%s)_" % (r["title"], STATUS_LABEL.get(r["status"], r["status"])))
-        out.append("- **Affected:** `%s`" % r["target"])
-        out.append("- **Detected by:** %s%s" % (r["type"], (" / %s" % r["module"]) if r["module"] else ""))
+        out.append("### %s  _(%s)_" % (md_text(r["title"]), STATUS_LABEL.get(r["status"], r["status"])))
+        out.append("- **Affected:** %s" % md_code(r["target"]))
+        out.append("- **Detected by:** %s%s" % (md_text(r["type"]),
+                                               (" / %s" % md_text(r["module"])) if r["module"] else ""))
         if r["description"] and r["description"] != r["title"]:
-            out.append("- **Scanner detail:** %s" % r["description"])
+            out.append("- **Scanner detail:** %s" % md_text(r["description"]))
         if r["notes"]:
-            out.append("- **Assessor notes:** %s" % r["notes"])
+            out.append("- **Assessor notes:** %s" % md_notes(r["notes"]))
         if r.get("writeup"):
             for key, label in WRITEUP_SECTIONS:
                 out.append("")

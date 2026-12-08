@@ -129,8 +129,9 @@ def parse_scope_line(line):
 def load_scope(path):
     out = []
     for line in Path(path).read_text().splitlines():
+        label = line.split("#", 1)[0].strip()
         for net in parse_scope_line(line):
-            out.append((net, line.strip()))
+            out.append((net, label))
     return out
 
 
@@ -160,7 +161,9 @@ def resolve(hostname):
         infos = socket.getaddrinfo(hostname, None)
         ips = sorted({i[4][0] for i in infos})
         return hostname, ips
-    except socket.gaierror:
+    except (socket.gaierror, socket.herror, UnicodeError, ValueError):
+        # UnicodeError: a malformed name (empty or over-long label) fails to
+        # encode before any lookup; treat it as unresolved, don't crash the run
         return hostname, []
 
 
@@ -377,8 +380,15 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
         # Count via formula so it stays live if the client edits the Hosts tab
         cs.cell(row=i, column=1, value=prov).font = body
         cs.cell(row=i, column=2, value=svc).font = body
-        cs.cell(row=i, column=3,
-                value='=COUNTIFS(Hosts!$D:$D,A%d,Hosts!$F:$F,B%d&"*")' % (i, i)).font = body
+        # "SVC" or "SVC/<region>" exactly; a bare B&"*" would also count longer
+        # names that start the same (AMAZON vs AMAZON_CONNECT). The placeholder
+        # row has no text to match, so it gets the computed count.
+        if svc == "(unlabelled)":
+            val = n
+        else:
+            val = ('=COUNTIFS(Hosts!$D:$D,A{0},Hosts!$F:$F,B{0})'
+                   '+COUNTIFS(Hosts!$D:$D,A{0},Hosts!$F:$F,B{0}&"/*")').format(i)
+        cs.cell(row=i, column=3, value=val).font = body
         for c in range(1, 4):
             cs.cell(row=i, column=c).border = box
     autosize(cs, [22, 30, 10])
