@@ -1124,6 +1124,13 @@ Remediation.
 BBOT 3.x and Python 3.10+. BBOT's CLI changed a lot in 3.0 (`--strict-scope`,
 the `-t`/`-s` target/seed split), so 2.x won't work.
 
+## Working with Claude Code
+
+When using Claude Code to triage Landlord's xlsx output, see
+[CLAUDE.md](./CLAUDE.md) for the DNS verification workflow Claude will
+follow. The goal is to make sure the operator understands the
+infrastructure behind each target before any active scanning begins.
+
 ## Tests
 
 `tests/run.sh` checks the whole toolkit offline in about a minute, with
