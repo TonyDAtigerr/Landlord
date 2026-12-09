@@ -35,6 +35,21 @@ urls_detailed.txt
 js_endpoints.txt
 js_endpoints_detailed.tsv
 js_secrets.txt
+all_hostnames_sources.tsv
+name_unverified_hosts.txt
+# -c "Client" adds the client name to report file names
+scope_report_*.xlsx
+scope_check_*.json
+out_of_scope_for_client_*.tsv
+client_report_*
+report_*.html
+report_*.md
+# bscope downloads
+bscope-export*
+bscope-report*
+emails*.txt
+js_endpoints*.csv
+js_endpoints_*.txt
 
 # Secrets
 secrets.yml

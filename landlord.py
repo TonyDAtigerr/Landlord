@@ -8,8 +8,17 @@ unresolved. Optionally exports a client-ready Excel workbook.
 
 usage: landlord hostnames.txt scope.txt [options]
 
+Hostnames file: one hostname (or IP) per line, optionally followed by
+whitespace and a comma-separated list of the sources it came from
+("www.example.com  crt,subfinder"). The sources fill the report's Source column.
+
 Scope file accepts CIDRs, single IPs, ranges (a.b.c.d-a.b.c.e), hostnames,
 blank lines and '#' comments.
+
+With --domain and/or --name, an in-scope hostname that is not under a client
+domain and does not contain a client name is marked "Name unverified": its IP
+is in scope, but shared hosting, CDNs and WAFs put other companies' sites on
+the same IP, so the hostname must be confirmed before it is tested.
 """
 __version__ = "1.0.0"
 
@@ -72,6 +81,7 @@ def find_azure_json_url(cloud):
 # Range loaders - each returns a list of (IPNetwork, label)
 # --------------------------------------------------------------------------- #
 def load_azure(cloud="public", local_file=None, refresh=False):
+    """Load Azure service-tag ranges, from local_file or Microsoft's download."""
     if local_file:
         data = json.loads(Path(local_file).read_text())
     else:
@@ -89,6 +99,7 @@ def load_azure(cloud="public", local_file=None, refresh=False):
 
 
 def load_aws(refresh=False):
+    """Load AWS's published IPv4 and IPv6 ranges, labelled service/region."""
     data = json.loads(cached_get("aws.json", AWS_URL, refresh=refresh))
     out = []
     for obj in data.get("prefixes", []):
@@ -99,6 +110,7 @@ def load_aws(refresh=False):
 
 
 def load_gcp(refresh=False):
+    """Load Google Cloud's published ranges, labelled service/scope."""
     data = json.loads(cached_get("gcp.json", GCP_URL, refresh=refresh))
     out = []
     for obj in data.get("prefixes", []):
@@ -108,7 +120,7 @@ def load_gcp(refresh=False):
 
 
 def parse_scope_line(line):
-    """Return a list of IPNetwork objects for one scope-file line."""
+    """Parse one scope-file line into a list of IPNetworks (hostnames are resolved)."""
     line = line.split("#", 1)[0].strip()
     if not line:
         return []
@@ -127,6 +139,7 @@ def parse_scope_line(line):
 
 
 def load_scope(path):
+    """Load the scope file as (IPNetwork, label) pairs; the label is the line sans comment."""
     out = []
     for line in Path(path).read_text().splitlines():
         label = line.split("#", 1)[0].strip()
@@ -142,11 +155,13 @@ class RangeIndex:
     """Fast membership via a merged IPSet; label lookup only on a hit."""
 
     def __init__(self, name, entries):
+        """Index entries, a list of (IPNetwork, label), under the category name."""
         self.name = name
         self.entries = entries
         self.ipset = IPSet(net for net, _ in entries)
 
     def match(self, ip):
+        """Return the label of the first range holding ip, or None if none does."""
         ip = IPAddress(ip)
         if ip not in self.ipset:
             return None
@@ -157,6 +172,7 @@ class RangeIndex:
 
 
 def resolve(hostname):
+    """Resolve hostname to (hostname, sorted unique IPs); [] when it doesn't resolve."""
     try:
         infos = socket.getaddrinfo(hostname, None)
         ips = sorted({i[4][0] for i in infos})
@@ -165,6 +181,92 @@ def resolve(hostname):
         # UnicodeError: a malformed name (empty or over-long label) fails to
         # encode before any lookup; treat it as unresolved, don't crash the run
         return hostname, []
+
+
+# --------------------------------------------------------------------------- #
+# Hostnames input
+# --------------------------------------------------------------------------- #
+def load_hostnames(path):
+    """Read the hostnames file into {hostname: [sources]}, in file order.
+
+    A line is a hostname, optionally followed by whitespace and comma-separated
+    sources. Repeated hostnames merge their sources.
+    """
+    hosts = {}
+    for line in Path(path).read_text().splitlines():
+        parts = line.split("#", 1)[0].split()
+        if not parts:
+            continue
+        srcs = hosts.setdefault(parts[0].lower().rstrip("."), [])
+        for src in (parts[1].split(",") if len(parts) > 1 else []):
+            if src and src not in srcs:
+                srcs.append(src)
+    return hosts
+
+
+# --------------------------------------------------------------------------- #
+# Client name check
+# --------------------------------------------------------------------------- #
+def load_domains(items):
+    """Expand --domain values (a domain, or a file of them) into a set of domains."""
+    out = set()
+    for item in items or []:
+        lines = Path(item).read_text().splitlines() if os.path.isfile(item) else [item]
+        for line in lines:
+            d = line.split("#", 1)[0].strip().lower().rstrip(".")
+            if d.startswith("*."):
+                d = d[2:]
+            if d:
+                out.add(d)
+    return out
+
+
+def _squash(text):
+    """Lowercase text and drop everything but letters and digits."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def name_keywords(names, domains):
+    """Build the client-name keywords a hostname may contain.
+
+    Each --name value counts whole ("Acme Corp" -> "acmecorp"), as does
+    the first label of each client domain ("acmecorp.com" -> "acmecorp").
+    Keywords shorter than 4 characters would match too much and are dropped.
+    """
+    words = {_squash(n) for n in names or []}
+    words |= {_squash(d.split(".")[0]) for d in domains if d.split(".")[0] != "www"}
+    return {w for w in words if len(w) >= 4}
+
+
+def name_matches(host, domains, keywords):
+    """True if host is (under) a client domain, contains a client keyword, or is an IP."""
+    try:
+        IPAddress(host)
+        return True
+    except (AddrFormatError, ValueError):
+        pass
+    if any(host == d or host.endswith("." + d) for d in domains):
+        return True
+    squashed = _squash(host)
+    return any(k in squashed for k in keywords)
+
+
+def mark_names(results, domains, keywords):
+    """Set r["name_verified"] on every row; return the set of unverified hosts.
+
+    Only rows in the agreed scope are checked: the IP is the client's, but the
+    hostname may belong to another tenant on the same shared IP. Without any
+    domains or keywords nothing is checked and name_verified is None.
+    """
+    unverified = set()
+    for r in results:
+        if not (domains or keywords) or r["category"] != "scope":
+            r["name_verified"] = None
+            continue
+        r["name_verified"] = name_matches(r["host"], domains, keywords)
+        if not r["name_verified"]:
+            unverified.add(r["host"])
+    return unverified
 
 
 # --------------------------------------------------------------------------- #
@@ -203,7 +305,11 @@ SCOPE_STATUS_COLORS = {
     "Review (cloud)": "F9A825",  # amber
     "Unresolved": "757575",      # grey
     "Partly in scope": "6A1B9A", # purple
+    "Name unverified": "EF6C00", # orange
 }
+NAME_NOTE = ("IP is in scope, but the hostname matches no client domain or name. "
+             "Shared hosting, CDNs and WAFs serve other companies' sites from the "
+             "same IP: confirm this hostname is yours before it is tested.")
 
 
 def mark_split(results):
@@ -236,8 +342,11 @@ def split_note(r, split):
             "is yours before it is tested." % ", ".join(info["scope"]))
 
 
-def export_xlsx(path, results, unresolved, client=None, assessor=None):
-    """Write a client-ready workbook: Hosts, Summary (with charts), Cloud Services."""
+def export_xlsx(path, results, unresolved, client=None, assessor=None, sources=None):
+    """Write a client-ready workbook: Summary (with charts), Hosts, Cloud Services, Methodology.
+
+    sources maps hostname -> [source names] for the Hosts sheet's Source column.
+    """
     try:
         from openpyxl import Workbook
         from openpyxl.chart import BarChart, PieChart, Reference
@@ -262,38 +371,63 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
         cats.append("unresolved")
 
     def header(ws, row, cols):
+        """Write a styled header row."""
         for i, c in enumerate(cols, 1):
             cell = ws.cell(row=row, column=i, value=c)
             cell.font, cell.fill, cell.border = hdr_font, hdr_fill, box
             cell.alignment = Alignment(horizontal="center")
 
     def autosize(ws, widths):
+        """Set column widths, from column A."""
         for i, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = w
 
     wb = Workbook()
 
-    # ---- Hosts sheet ---------------------------------------------------------
+    sources = sources or {}
+
+    def source(host):
+        """Source column text for host."""
+        return ", ".join(sources.get(host, []))
+
+    # ---- Hosts sheet ------------------------------------------------------------
     ws = wb.active
     ws.title = "Hosts"
-    cols = ["Hostname", "IP Address", "IP Version", "Classification", "In Scope", "Provider / Service", "Notes"]
+    # Classification (D) and Provider / Service (F) are referenced by formulas on
+    # the other sheets; new columns go after them.
+    cols = ["Hostname", "IP Address", "IP Version", "Classification", "In Scope",
+            "Provider / Service", "Source", "Notes"]
     header(ws, 1, cols)
     split = mark_split(results)
-    # A split host's rows sit together, right after the fully in-scope hosts, so
-    # its in-scope and out-of-scope IPs read as one host rather than a contradiction.
+
     def sort_key(r):
-        group = 1 if r["host"] in split else (0 if r["category"] == "scope" else 1 + cats.index(r["category"]))
+        """Order rows: in scope, then split hosts (kept together), then the rest by category.
+
+        A split host's in-scope and out-of-scope IPs then read as one host rather
+        than a contradiction. Name-unverified hosts follow the verified in-scope ones.
+        """
+        if r["host"] in split:
+            group = 2
+        elif r["category"] == "scope":
+            group = 1 if r.get("name_verified") is False else 0
+        else:
+            group = 2 + cats.index(r["category"])
         return (group, r["host"], cats.index(r["category"]), r["ip"])
+
     rows = sorted(results, key=sort_key)
     r_i = 2
     for r in rows:
         st = SCOPE_STATUS.get(r["category"], "Review (cloud)")
-        note = ""
+        notes = []
         if r["host"] in split:
-            st, note = "Partly in scope", split_note(r, split)
+            st = "Partly in scope"
+            notes.append(split_note(r, split))
+        if r.get("name_verified") is False:
+            st = "Name unverified"
+            notes.append(NAME_NOTE)
         vals = [r["host"], r["ip"], "IPv6" if ":" in r["ip"] else "IPv4",
                 CATEGORY_LABELS[r["category"]], st,
-                r["match"] if r["category"] != "scope" else "", note]
+                r["match"] if r["category"] != "scope" else "", source(r["host"]), " ".join(notes)]
         for c_i, v in enumerate(vals, 1):
             cell = ws.cell(row=r_i, column=c_i, value=v)
             cell.font, cell.border = body, box
@@ -304,7 +438,7 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
         r_i += 1
     for h in unresolved:
         vals = [h, "", "", CATEGORY_LABELS["unresolved"], SCOPE_STATUS["unresolved"], "",
-                "No DNS record found at time of assessment"]
+                source(h), "No DNS record found at time of assessment"]
         for c_i, v in enumerate(vals, 1):
             cell = ws.cell(row=r_i, column=c_i, value=v)
             cell.font, cell.border = body, box
@@ -315,13 +449,13 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
         r_i += 1
     last = r_i - 1
     if last >= 2:
-        tbl = Table(displayName="Hosts", ref="A1:G%d" % last)
+        tbl = Table(displayName="Hosts", ref="A1:H%d" % last)
         tbl.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=True)
         ws.add_table(tbl)
     ws.freeze_panes = "A2"
-    autosize(ws, [42, 40, 11, 22, 16, 38, 45])
+    autosize(ws, [42, 40, 11, 22, 16, 38, 24, 45])
 
-    # ---- Summary sheet (counts are live formulas over the Hosts sheet) ---------
+    # ---- Summary sheet (counts are live formulas over the Hosts sheet) ----------
     ss = wb.create_sheet("Summary", 0)
     ss["A1"] = "External Infrastructure Overview"
     ss["A1"].font = title
@@ -367,7 +501,7 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
     pie.dataLabels.showLeaderLines = False
     ss.add_chart(pie, "E2")
 
-    # ---- Cloud Services sheet + bar chart --------------------------------------
+    # ---- Cloud Services sheet + bar chart ---------------------------------------
     svc_counts = {}
     for r in results:
         if r["category"] not in ("scope", "out"):
@@ -395,7 +529,8 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
     if svc_rows:
         top = min(len(svc_rows), 15)
 
-        def service_bar():  # a chart object can only live on one sheet, so build one per sheet
+        def service_bar():
+            """Build the service bar chart; a chart object can only live on one sheet."""
             bar = BarChart()
             bar.type = "bar"
             bar.title = "Hosts by cloud service (top %d)" % top
@@ -408,7 +543,7 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
         cs.add_chart(service_bar(), "E2")
         ss.add_chart(service_bar(), "E22")
 
-    # ---- Methodology / legend ----------------------------------------------------
+    # ---- Methodology sheet --------------------------------------------------------
     ms = wb.create_sheet("Methodology")
     notes = [
         ("How to read this workbook", bold),
@@ -433,7 +568,15 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
          "least one outside it (often an IPv6 address, a CDN, or a second site). Its rows "
          "are kept together; the Classification column still applies to each IP, and the "
          "Notes column names the other addresses. Confirm the out-of-scope IPs before "
-         "they are tested.", body),
+         "they are tested. Name unverified: the IP is in the agreed scope, but the "
+         "hostname matches no client domain or client name. Shared hosting, CDNs and WAFs "
+         "serve other companies' sites from the same IP, so confirm the hostname is yours "
+         "before it is tested.", body),
+        ("", body),
+        ("Source column", bold),
+        ("Where each hostname was found: the discovery source(s) that reported it "
+         "(certificate transparency, passive DNS, a search engine, ...). 'TARGET' means "
+         "it was supplied as a starting domain.", body),
         ("", body),
         ("Sources", bold),
         ("Azure ranges: %s" % AZURE_PAGES["public"][0], body),
@@ -449,10 +592,13 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None):
 
 
 # --------------------------------------------------------------------------- #
+# Command line
+# --------------------------------------------------------------------------- #
 def main():
+    """Parse arguments, classify every host, print the report and write the exports."""
     ap = argparse.ArgumentParser(prog="landlord", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version="landlord " + __version__)
-    ap.add_argument("hostnames", help="file with one hostname (or IP) per line")
+    ap.add_argument("hostnames", help="file with one hostname (or IP) per line, optionally followed by its sources")
     ap.add_argument("scope", help="scope file: CIDRs, IPs, ranges, hostnames")
     ap.add_argument("--azure-cloud", choices=["public", "gov", "both", "none"], default="public")
     ap.add_argument("--azure-file", help="use a locally downloaded ServiceTags JSON instead of fetching")
@@ -464,11 +610,16 @@ def main():
     ap.add_argument("--csv", metavar="FILE", help="write results as CSV")
     ap.add_argument("--xlsx", metavar="FILE", help="write a client-ready Excel workbook (Summary with charts, Hosts, Cloud Services)")
     ap.add_argument("--client", help="client name shown on the Summary tab")
+    ap.add_argument("--domain", action="append", metavar="DOMAIN|FILE",
+                    help="client domain, or a file of them (repeatable); in-scope hostnames "
+                         "outside these and not matching --name are marked 'Name unverified'")
+    ap.add_argument("--name", action="append", metavar="NAME",
+                    help="client name a hostname may contain, e.g. 'Acme Corp' (repeatable)")
     ap.add_argument("--assessor", help="assessor / company name shown on the Summary tab")
     ap.add_argument("-q", "--quiet", action="store_true", help="suppress console report")
     args = ap.parse_args()
 
-    # Build range indexes ----------------------------------------------------
+    # ---- Build range indexes ---------------------------------------------------
     indexes = [RangeIndex("scope", load_scope(args.scope))]
     try:
         if args.azure_file:
@@ -490,13 +641,12 @@ def main():
         except Exception as e:
             print("WARNING: GCP ranges unavailable (%s)" % e, file=sys.stderr)
 
-    # Resolve ---------------------------------------------------------------
-    hostnames = [l.strip() for l in Path(args.hostnames).read_text().splitlines()]
-    hostnames = list(dict.fromkeys(h for h in hostnames if h and not h.startswith("#")))
+    # ---- Resolve -----------------------------------------------------------------
+    sources = load_hostnames(args.hostnames)
     with ThreadPoolExecutor(max_workers=args.threads) as pool:
-        resolved = list(pool.map(resolve, hostnames))
+        resolved = list(pool.map(resolve, sources))
 
-    # Classify ---------------------------------------------------------------
+    # ---- Classify ----------------------------------------------------------------
     results = []  # one row per (host, ip)
     unresolved = []
     for host, ips in resolved:
@@ -504,7 +654,7 @@ def main():
             unresolved.append(host)
             continue
         for ip in ips:
-            row = {"host": host, "ip": ip, "category": "out", "match": ""}
+            row = {"host": host, "ip": ip, "category": "out", "match": "", "sources": sources[host]}
             for idx in indexes:
                 label = idx.match(ip)
                 if label is not None:
@@ -512,8 +662,10 @@ def main():
                     break  # first index wins: explicit scope beats cloud ranges
             results.append(row)
     split = mark_split(results)
+    domains = load_domains(args.domain)
+    unverified = mark_names(results, domains, name_keywords(args.name, domains))
 
-    # Output -----------------------------------------------------------------
+    # ---- Output ------------------------------------------------------------------
     if not args.quiet:
         order = [i.name for i in indexes] + ["out"]
         titles = {
@@ -525,7 +677,7 @@ def main():
             "out": "OUT OF SCOPE",
         }
         for cat in order:
-            rows = [r for r in results if r["category"] == cat]
+            rows = [r for r in results if r["category"] == cat and r["host"] not in unverified]
             print("%s  [%d]" % (titles[cat], len(rows)))
             print("*" * 60)
             for r in rows:
@@ -538,22 +690,36 @@ def main():
             for o in split[h]["other"]:
                 print("%-45s   other: %s  %s %s" % ("", o["ip"], o["category"], o["match"]))
         print()
+        print("IN SCOPE BY IP, NAME UNVERIFIED (confirm before testing)  [%d]" % len(unverified))
+        print("*" * 60)
+        for r in results:
+            if r["host"] in unverified and r["category"] == "scope":
+                print("%-45s %-40s %s" % (r["host"], r["ip"], ",".join(r["sources"])))
+        print()
         print("DID NOT RESOLVE  [%d]" % len(unresolved))
         print("*" * 60)
         for h in unresolved:
             print(h)
 
     if args.json:
-        Path(args.json).write_text(json.dumps({"results": results, "unresolved": unresolved}, indent=2))
+        Path(args.json).write_text(json.dumps({
+            "results": results,
+            "unresolved": unresolved,
+            "unresolved_sources": {h: sources[h] for h in unresolved},
+        }, indent=2))
     if args.csv:
         with open(args.csv, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["host", "ip", "category", "match", "split"])
+            w = csv.DictWriter(f, fieldnames=["host", "ip", "category", "match", "split",
+                                              "name_verified", "sources"])
             w.writeheader()
-            w.writerows(results)
+            for r in results:
+                w.writerow(dict(r, sources=";".join(r["sources"])))
             for h in unresolved:
-                w.writerow({"host": h, "ip": "", "category": "unresolved", "match": ""})
+                w.writerow({"host": h, "ip": "", "category": "unresolved", "match": "",
+                            "sources": ";".join(sources[h])})
     if args.xlsx:
-        export_xlsx(args.xlsx, results, unresolved, client=args.client, assessor=args.assessor)
+        export_xlsx(args.xlsx, results, unresolved, client=args.client,
+                    assessor=args.assessor, sources=sources)
 
 
 if __name__ == "__main__":

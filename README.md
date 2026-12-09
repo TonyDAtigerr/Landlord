@@ -98,7 +98,7 @@ How the tool handles them:
   `out_of_scope_for_client.xlsx` the extra IP is marked "Partly in scope", so
   the client knows it's another address for a host you're already testing.
 - **The scan.** The hostname is still scanned, because its in-scope IP shows
-  it's the client's. But BBOT connects by name, so web requests and the port
+  it's the client's (unless it is also [name unverified](#name-unverified-hosts)). But BBOT connects by name, so web requests and the port
   scan can reach the other IPs too. At the `Proceed?` prompt the tool lists
   every partly in-scope host and its other IPs. They're also saved in
   `split_hosts.txt`.
@@ -113,6 +113,29 @@ What to do:
    within the provider's testing policy, and don't port-scan that IP.
 4. Until then, to stay on your scope IPs only, delete the hostname from
    `active_targets.txt` at the prompt. Its in-scope IP is still scanned.
+
+### Name-unverified hosts
+
+The reverse problem: a hostname resolves to an IP in your scope file, but the
+name isn't the client's. One IP can serve many companies' sites (shared cloud
+hosting, a WAF or CDN front door, virtual hosting), and passive sources report
+every name they ever saw on it. If the client's scope lists a shared Azure or
+Barracuda WAF IP, every other tenant on it shows up as "in scope".
+
+landlord checks each in-scope hostname against the `-d` domains and the client
+names (`-c`, plus any `--name`, and the first label of each `-d` domain). A
+hostname that is under none of the domains and contains none of the names is
+marked **Name unverified**:
+
+- `scope_report.xlsx` shows it in orange in the In Scope column, with a note.
+- `out_of_scope_for_client.xlsx` lists it as "In-scope IP, name unverified" so
+  the client can say whether it's theirs.
+- It is **not** actively scanned. It's listed in `name_unverified_hosts.txt`
+  with its IPs and sources. The IP itself is still scanned.
+
+To confirm one, check its TLS certificate and WHOIS, or just ask the client.
+If it is theirs, add it (or its parent domain) to `-d` and rerun with
+`--resume`; the passive scan isn't repeated.
 
 ---
 
@@ -405,7 +428,8 @@ belong to separate businesses under separate contracts, so ask when in doubt.
 | `-s` | FILE | **Required.** Authorized scope: IPs, CIDRs, `a-b` ranges or hostnames, one per line. |
 | `-d` | FILE or DOMAIN | Seed domains. Repeatable, files and domains can be mixed. Leave it out to run seed prep. |
 | `-o` | DIR | Output folder (default: the current directory). |
-| `-c` / `-a` | "Name" | Client / assessor name on the reports. |
+| `-c` / `-a` | "Name" | Client / assessor name on the reports. `-c` is also added to the report file names (`scope_report_Acme_Corp.xlsx`) and to bscope's downloads, and feeds the name check. |
+| `--name` | WORD | Another client name or brand a client hostname may contain (repeatable). See [Name-unverified hosts](#name-unverified-hosts). |
 | `--passive-only` | | Discovery and scope report only. Never touches the client. |
 | `--active-only` | | Skip discovery and the scope check. Scan the seeds and scope directly, still limited by `--strict-scope`. Use it once scope is settled. |
 | `--deep` | | Loud, intrusive active scan (see below). |
@@ -476,10 +500,18 @@ Only use it when the client gave you the domain list. Never use it on a
 Paths in the console output are relative to where you ran `recon.sh`, so you
 can paste them straight into the next command.
 
-**For the client**
-- `scope_report.xlsx`: the full scope classification, with charts.
-- `out_of_scope_for_client.xlsx`: hosts outside scope or in cloud ranges, with
-  "Yours?" and "OK to test?" columns for the client to fill in.
+**For the client** (with `-c "Acme Corp"` the reports are named
+`scope_report_Acme_Corp.xlsx`, `out_of_scope_for_client_Acme_Corp.xlsx` and
+`scope_check_Acme_Corp.json`)
+- `scope_report.xlsx`: the full scope classification, with charts. The Hosts
+  sheet has a **Source** column: the BBOT module(s) that found each hostname
+  (`crt`, `hackertarget`, ...; `TARGET` means it was one of your seeds).
+- `out_of_scope_for_client.xlsx`: hosts outside scope or in cloud ranges, plus
+  name-unverified hosts, with "Yours?" and "OK to test?" columns for the client
+  to fill in.
+- `name_unverified_hosts.txt`: hostnames on an in-scope IP that match none of
+  the `-d` domains or client names. Not scanned. See
+  [Name-unverified hosts](#name-unverified-hosts).
 - `out_of_scope_ips.txt`: just the out-of-scope IPs.
 - `split_hosts.txt`: in-scope hostnames that also resolve to IPs outside
   scope, with both sets of IPs. See [Partly in-scope hosts](#partly-in-scope-hosts).
@@ -521,7 +553,8 @@ can paste them straight into the next command.
 - `01_passive/passive_<RUN_ID>/`, `03_active/active_<RUN_ID>/`: BBOT output,
   one folder per run. The active `output.json` is what bscope and report.py
   read. DeHashed credentials are in the passive one (`./bscope.sh passive`).
-- `all_hostnames.txt`, `scope_check.json`: intermediate data.
+- `all_hostnames.txt`, `all_hostnames_sources.tsv` (each hostname and the
+  BBOT modules that found it), `scope_check.json`: intermediate data.
 
 ---
 
@@ -551,13 +584,20 @@ hostnames.txt + scope.txt
 
 ### 1. Scope-check your hostnames (`landlord.py`)
 
-Input: hostnames (or IPs), one per line, and your scope file.
+Input: hostnames (or IPs), one per line, and your scope file. A line may add
+the sources it came from after whitespace (`www.acme.com  crt,subfinder`);
+they fill the report's Source column.
 
 ```bash
 landlord.py hostnames.txt scope.txt \
   --json scope_check.json --xlsx scope_report.xlsx \
-  --client "Client" --assessor "Your Co"
+  --client "Client" --assessor "Your Co" \
+  --domain domains.txt --name "Client"
 ```
+
+- `--domain` (a domain or a file of them) and `--name` turn on the name check:
+  an in-scope hostname outside those domains that doesn't contain a client name
+  is marked **Name unverified** and gets its own console section.
 
 - `--json` is what step 2 reads. `--xlsx` is the report for the client.
 - `--gcp` adds Google Cloud ranges. `--refresh` re-downloads the cloud ranges
@@ -573,7 +613,7 @@ Pull the in-scope hostnames from landlord's JSON and add any in-scope IPs with
 no hostname, since they need scanning too:
 
 ```bash
-jq -r '.results[] | select(.category=="scope") | .host' scope_check.json \
+jq -r '.results[] | select(.category=="scope" and .name_verified != false) | .host' scope_check.json \
   | sort -u > inscope_hostnames.txt
 
 cat inscope_hostnames.txt extra_inscope_ips.txt 2>/dev/null \
@@ -1055,11 +1095,8 @@ jq -r 'select(.type=="STORAGE_BUCKET") | .data.url'   "$A" | sort -u > buckets.t
 # URLs (for feroxbuster, ffuf or Burp)
 jq -r 'select(.type=="URL" or .type=="URL_UNVERIFIED") | .data' "$A" | sort -u > urls.txt
 
-# Emails, plus the user-enumeration commands bscope suggests
-jq -r 'select(.type=="EMAIL_ADDRESS") | .data' "$A" | tr 'A-Z' 'a-z' | sort -u > emails.txt
-for d in $(cut -d@ -f2 emails.txt | sort -u); do
-  echo "o365spray --enum -U emails.txt --domain $d --enum-module oauth2"
-done
+# Emails, grouped by domain
+jq -r 'select(.type=="EMAIL_ADDRESS") | .data' "$A" | tr 'A-Z' 'a-z' | sort -u | sort -t@ -k2,2 -k1,1 > emails.txt
 ```
 
 For triage, open `findings.tsv` in a spreadsheet and add Status and Notes

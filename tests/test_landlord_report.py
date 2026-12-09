@@ -70,6 +70,55 @@ class LandlordTests(unittest.TestCase):
         self.assertEqual(got["EC2"], 1)
         self.assertEqual(got["AzureAD"], 1)
 
+    def test_hostnames_file_with_sources(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "hosts.txt")
+        with open(p, "w") as f:
+            f.write("WWW.Example.com.  crt,subfinder\nb.example.com\n# comment\n"
+                    "www.example.com\tcrt,dnsdumpster\n")
+        self.assertEqual(landlord.load_hostnames(p), {
+            "www.example.com": ["crt", "subfinder", "dnsdumpster"], "b.example.com": []})
+
+    def test_name_check(self):
+        domains = {"acmecorp.com"}
+        kw = landlord.name_keywords(["Acme Corp"], domains)
+        self.assertEqual(kw, {"acmecorp"})
+        rows = [{"host": h, "ip": "203.0.113.10", "category": "scope", "match": ""} for h in (
+            "portal.acmecorp.com", "acmecorp.com", "acmecorp-cdn.net",
+            "www.othertenant.example", "app1.prod.waf-vendor.example")]
+        rows.append({"host": "other.example", "ip": "8.8.8.8", "category": "out", "match": ""})
+        rows.append({"host": "10.0.0.1", "ip": "10.0.0.1", "category": "scope", "match": ""})
+        bad = landlord.mark_names(rows, domains, kw)
+        self.assertEqual(bad, {"www.othertenant.example", "app1.prod.waf-vendor.example"})
+        self.assertIsNone(rows[5]["name_verified"])     # out of scope: not checked
+        self.assertTrue(rows[6]["name_verified"])       # bare IP: nothing to check
+        # no domains or names given: nothing is checked
+        self.assertEqual(landlord.mark_names(rows, set(), set()), set())
+
+    def test_xlsx_source_column_and_unverified_status(self):
+        rows = [{"host": "a.example.com", "ip": "10.0.0.1", "category": "scope", "match": "x",
+                 "name_verified": True},
+                {"host": "other.net", "ip": "10.0.0.1", "category": "scope", "match": "x",
+                 "name_verified": False}]
+        landlord.mark_split(rows)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "o.xlsx")
+        landlord.export_xlsx(p, rows, ["gone.example.com"], sources={
+            "a.example.com": ["crt", "TARGET"], "other.net": ["hackertarget"],
+            "gone.example.com": ["wayback"]})
+        ws = openpyxl.load_workbook(p)["Hosts"]
+        head = [c.value for c in ws[1]]
+        self.assertEqual(head[3], "Classification")      # formulas on other sheets use D and F
+        self.assertEqual(head[5], "Provider / Service")
+        got = {r[0]: r for r in ws.iter_rows(min_row=2, values_only=True)}
+        src, status = head.index("Source"), head.index("In Scope")
+        self.assertEqual(got["a.example.com"][src], "crt, TARGET")
+        self.assertEqual(got["a.example.com"][status], "Yes")
+        self.assertEqual(got["other.net"][status], "Name unverified")
+        self.assertEqual(got["gone.example.com"][src], "wayback")
+
     def test_runs_offline_end_to_end(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

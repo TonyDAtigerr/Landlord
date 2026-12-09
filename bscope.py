@@ -1680,9 +1680,8 @@ def meta_row(ev):
 
 
 def collect_emails(events):
-    """Unique, lowercased email addresses discovered in the scan (BBOT
-    EMAIL_ADDRESS events), sorted. Intended to be exported and fed into
-    user-enumeration tools (onedrive_user_enum, o365enum, etc.)."""
+    """Unique, lowercased email addresses from BBOT EMAIL_ADDRESS events,
+    grouped by domain (sorted by domain, then address)."""
     rx = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
     seen = {}
     for ev in events:
@@ -1691,7 +1690,7 @@ def collect_emails(events):
         blob = (ev.get("data_str", "") or "") + " " + (ev.get("host", "") or "")
         for m in rx.findall(blob):
             seen[m.strip().lower()] = True
-    return sorted(seen)
+    return sorted(seen, key=lambda e: (e.rpartition("@")[2], e))
 
 
 def build_markdown(events, store):
@@ -3075,8 +3074,8 @@ function renderJsep(){
     h+=`<span class="chip ${jsMethod===m?'on':''}" style="${jsMethod===m?'background:var(--accent)':''}" onclick="${hx('setJsMethod('+JSON.stringify(m)+')')}">${esc(m)} <span class="muted">${c}</span></span>`);
   h+='</div><div class="bar">';
   h+=`<button class="btn" onclick="copyJsep()">&#128203; Copy URLs</button>`;
-  h+=`<a class="btn" href="/api/export?fmt=jsendpoints" download="js_endpoints.txt" style="text-decoration:none">&#8681; Download .txt</a>`;
-  h+=`<a class="btn" href="/api/export?fmt=jsendpoints_csv" download="js_endpoints.csv" style="text-decoration:none">&#8681; Download .csv</a>`;
+  h+=`<a class="btn" href="/api/export?fmt=jsendpoints" download style="text-decoration:none">&#8681; Download .txt</a>`;
+  h+=`<a class="btn" href="/api/export?fmt=jsendpoints_csv" download style="text-decoration:none">&#8681; Download .csv</a>`;
   h+=`<span class="muted">${rows.length} endpoint${rows.length===1?'':'s'} &middot; ${JSLIST.length} unique URL${JSLIST.length===1?'':'s'} &middot; search box filters this list</span></div>`;
   h+='<p class="hint">API endpoints and paths jsluice found in the site&rsquo;s JavaScript, on in-scope hosts only. <code>EXPR</code> marks a part the code fills in at runtime. Click a URL to copy it. Possible secrets are in the Findings tab (module <code>jsluice</code>).</p>';
   if(!rows.length){h+='<div class="empty">No endpoints matched.</div>';document.getElementById('view-jsep').innerHTML=h;return;}
@@ -3275,33 +3274,8 @@ function renderMeta(){
 }
 
 /* ---------------- EMAILS ---------------- */
-function copyEmails(){copy((DATA.emails||[]).join('\n'));toast((DATA.emails||[]).length+' emails copied');}
-function emailEnumCmds(d){
-  // d is a domain; emails.txt is the exported address list (full user@dom lines).
-  return [
-    ['o365spray \u2014 user enum (oauth2)',
-       `o365spray --enum -U emails.txt --domain ${d} --enum-module oauth2`],
-    ['o365spray \u2014 user enum (onedrive, unauthenticated)',
-       `o365spray --enum -U emails.txt --domain ${d} --enum-module onedrive`],
-    ['onedrive_user_enum',
-       `python3 onedrive_enum.py -d ${d} -U emails.txt`],
-  ];
-}
-function emailCmdBlock(doms){
-  let h='';
-  const many=doms.length>6;
-  const shown=many?['<domain>']:doms;
-  h+='<p class="muted" style="margin:14px 0 4px">Ready-to-run user enumeration'
-    +(many?(' (template \u2014 '+doms.length+' domains found; swap in each)'):'')+':</p>';
-  shown.forEach(d=>{
-    if(shown.length>1)h+=`<div class="muted" style="margin:8px 0 2px">&#9656; ${esc(d)}</div>`;
-    emailEnumCmds(d).forEach(c=>{
-      h+=`<div class="cmd"><code title="${esc(c[0])}">${esc(c[1])}</code>`
-        +`<button class="copy" onclick="${hx('copy('+JSON.stringify(c[1])+')')}">copy</button></div>`;
-    });
-  });
-  return h;
-}
+function copyEmails(list){list=list||DATA.emails||[];copy(list.join('\n'));toast(list.length+' email'+(list.length===1?'':'s')+' copied');}
+function copyDomainEmails(d){copyEmails((DATA.emails||[]).filter(e=>(e.split('@')[1]||'')===d));}
 function renderEmails(){
   const all=DATA.emails||[];const s=q();
   const list=s?all.filter(e=>e.toLowerCase().includes(s)):all;
@@ -3309,7 +3283,7 @@ function renderEmails(){
   h+=`<span class="muted">${all.length} email${all.length===1?'':'s'} found${s?(' &middot; '+list.length+' shown'):''}</span>`;
   if(all.length){
     h+=`<span class="chip" onclick="copyEmails()">&#128203; copy all</span>`;
-    h+=`<a class="chip" href="/api/export?fmt=emails" download="emails.txt" style="text-decoration:none">&#11015; download .txt</a>`;}
+    h+=`<a class="chip" href="/api/export?fmt=emails" download style="text-decoration:none">&#11015; download .txt</a>`;}
   h+='</div>';
   if(!all.length){
     h+='<div class="empty">No emails discovered. Run bbot with email modules '
@@ -3317,17 +3291,17 @@ function renderEmails(){
       +'<span class="kbd">skymem</span>, <span class="kbd">hunterio</span>, '
       +'<span class="kbd">dehashed</span>&hellip;) to populate this.</div>';
     document.getElementById('view-emails').innerHTML=h;return;}
-  h+='<p class="muted" style="margin:-4px 0 10px">Deduplicated addresses. Export the .txt and feed it into user-enumeration tools &mdash; o365spray (with <span class="kbd">--enum-module</span>), onedrive_user_enum, &hellip;</p>';
-  const byDom={};all.forEach(e=>{const d=(e.split('@')[1]||'?');byDom[d]=(byDom[d]||0)+1;});
-  h+='<div class="bar">';Object.entries(byDom).sort((a,b)=>b[1]-a[1]).forEach(([d,c])=>
-    h+=`<span class="chip" onclick="${hx('setSearch('+JSON.stringify('@'+d)+')')}">${esc(d)} <span class="muted">${c}</span></span>`);
-  h+='</div>';
-  h+=emailCmdBlock(Object.keys(byDom).filter(d=>d&&d!=='?').sort());
   if(!list.length){h+='<div class="empty">No emails matched.</div>';document.getElementById('view-emails').innerHTML=h;return;}
-  h+='<table><thead><tr><th>#</th><th>Email</th><th>Domain</th></tr></thead><tbody>';
-  list.forEach((e,i)=>{const dom=e.split('@')[1]||'';
-    h+=`<tr><td class="muted">${i+1}</td><td class="mono" style="cursor:pointer" title="copy" onclick="${hx('copy('+JSON.stringify(e)+')')}">${esc(e)} &#128203;</td><td class="muted">${esc(dom)}</td></tr>`;});
-  h+='</tbody></table>';
+  // One section per domain, largest first
+  const byDom={};list.forEach(e=>{const d=e.split('@')[1]||'?';(byDom[d]=byDom[d]||[]).push(e);});
+  Object.entries(byDom).sort((a,b)=>b[1].length-a[1].length||a[0].localeCompare(b[0])).forEach(([d,es])=>{
+    h+=`<h3 style="margin:18px 0 6px;display:flex;align-items:center;gap:8px">${esc(d)}`
+      +` <span class="muted" style="font-weight:400;font-size:13px">${es.length}</span>`
+      +` <span class="chip" style="font-weight:400" onclick="${hx('copyDomainEmails('+JSON.stringify(d)+')')}">&#128203; copy</span></h3>`;
+    h+='<table><tbody>';
+    es.forEach(e=>{h+=`<tr><td class="mono" style="cursor:pointer" title="copy" onclick="${hx('copy('+JSON.stringify(e)+')')}">${esc(e)}</td></tr>`;});
+    h+='</tbody></table>';
+  });
   document.getElementById('view-emails').innerHTML=h;
 }
 
@@ -3424,7 +3398,14 @@ Promise.all([
 """
 
 
+def client_tag(client):
+    """File-name suffix for a client name: "Acme Corp" -> "_Acme_Corp"; "" for none."""
+    tag = re.sub(r"[^A-Za-z0-9]+", "_", client or "").strip("_")
+    return "_" + tag if tag else ""
+
+
 class Handler(BaseHTTPRequestHandler):
+    client_tag = ""
     events = []
     findings = []
     assets = []
@@ -3546,34 +3527,34 @@ class Handler(BaseHTTPRequestHandler):
             if fmt == "json":
                 body = build_json_export(self.events, self.store)
                 return self._send(200, body, ctype="application/json; charset=utf-8",
-                                  extra={"Content-Disposition": "attachment; filename=bscope-export.json"})
+                                  extra={"Content-Disposition": "attachment; filename=bscope-export%s.json" % self.client_tag})
             if fmt in ("xlsx", "excel", "workbook"):
                 body = build_xlsx(self.events, self.findings, self.assets, self.store,
                                   self.shots, getattr(self, "src_name", ""), self.js_endpoints)
                 return self._send(200, body,
                                   ctype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                  extra={"Content-Disposition": "attachment; filename=bscope-report.xlsx"})
+                                  extra={"Content-Disposition": "attachment; filename=bscope-report%s.xlsx" % self.client_tag})
             if fmt == "csv":
                 body = build_csv_export(self.events, self.store)
                 return self._send(200, body, ctype="text/csv; charset=utf-8",
-                                  extra={"Content-Disposition": "attachment; filename=bscope-export.csv"})
+                                  extra={"Content-Disposition": "attachment; filename=bscope-export%s.csv" % self.client_tag})
             if fmt == "jsendpoints":
                 return self._send(200, build_js_endpoints_txt(self.js_endpoints),
                                   ctype="text/plain; charset=utf-8",
-                                  extra={"Content-Disposition": "attachment; filename=js_endpoints.txt"})
+                                  extra={"Content-Disposition": "attachment; filename=js_endpoints%s.txt" % self.client_tag})
             if fmt == "jsendpoints_csv":
                 return self._send(200, build_js_endpoints_csv(self.js_endpoints),
                                   ctype="text/csv; charset=utf-8",
-                                  extra={"Content-Disposition": "attachment; filename=js_endpoints.csv"})
+                                  extra={"Content-Disposition": "attachment; filename=js_endpoints%s.csv" % self.client_tag})
             if fmt in ("emails", "email", "txt"):
                 body = "\n".join(collect_emails(self.events))
                 if body:
                     body += "\n"
                 return self._send(200, body, ctype="text/plain; charset=utf-8",
-                                  extra={"Content-Disposition": "attachment; filename=emails.txt"})
+                                  extra={"Content-Disposition": "attachment; filename=emails%s.txt" % self.client_tag})
             md = build_markdown(self.events, self.store)
             return self._send(200, md, ctype="text/markdown; charset=utf-8",
-                              extra={"Content-Disposition": "attachment; filename=bscope-report.md"})
+                              extra={"Content-Disposition": "attachment; filename=bscope-report%s.md" % self.client_tag})
 
         if path.startswith("/img/"):
             return self._serve_image(path[len("/img/"):])
@@ -3726,6 +3707,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1",
                     help="bind address (default 127.0.0.1; 0.0.0.0 to expose on LAN)")
     ap.add_argument("--port", type=int, default=7373, help="port (default 7373)")
+    ap.add_argument("--client", default="",
+                    help="client name, added to the file names of downloaded exports")
     args = ap.parse_args()
 
     if not os.path.isfile(args.infile):
@@ -3783,6 +3766,7 @@ def main():
     Handler.gw_by_file = gw_by_file
     Handler.gw_by_url = gw_by_url
     Handler.src_name = os.path.basename(args.infile)
+    Handler.client_tag = client_tag(args.client)
     Handler.prev_ids = prev_ids
     Handler.removed = removed
     Handler.compare_active = compare_active

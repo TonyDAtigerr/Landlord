@@ -39,7 +39,14 @@
 #
 # Options:
 #   -o DIR          output directory (default: the current directory)
-#   -c "Name"       client name for the landlord report
+#   -c "Name"       client name. Shown in the reports and added to their file
+#                   names (scope_report_Client_Name.xlsx, ...). Also used, with
+#                   the -d domains, to flag in-scope hostnames that don't look
+#                   like the client's (see --name)
+#   --name WORD     another client name or brand a hostname may contain
+#                   (repeatable). An in-scope hostname outside the -d domains
+#                   that contains neither this nor the -c name is marked
+#                   "Name unverified" and is NOT actively scanned
 #   -a "Name"       assessor/company name for the landlord report
 #   --gcp           also classify Google Cloud ranges in landlord
 #   --trust-seeds   the client authorized the -d domains themselves: actively scan
@@ -93,7 +100,7 @@
 set -o pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-SCOPE="" ; OUT="" ; CLIENT="" ; ASSESSOR="" ; GCP=0
+SCOPE="" ; OUT="" ; CLIENT="" ; ASSESSOR="" ; GCP=0 ; NAMES=()
 PASSIVE_ONLY=0 ; ACTIVE_ONLY=0 ; MODE="" ; NO_SERVE=0 ; YES=0 ; DNS_QPS=500 ; BSCOPE_PORT=7373
 DEEP=0 ; SECRETS="" ; TRUST_SEEDS=0
 # Standard active scan: solid coverage without the loudest modules.
@@ -150,6 +157,7 @@ while [ $# -gt 0 ]; do
     -d) SEEDS_IN+=("$2"); shift 2 ;;
     -o) OUT=$2; shift 2 ;;
     -c) CLIENT=$2; shift 2 ;;
+    --name) NAMES+=("$2"); shift 2 ;;
     -a) ASSESSOR=$2; shift 2 ;;
     --gcp) GCP=1; shift ;;
     --trust-seeds) TRUST_SEEDS=1; shift ;;
@@ -528,6 +536,7 @@ find_helper landlord.py || die "landlord.py not found on PATH or in $SELF_DIR"
 LANDLORD=("${HELPER[@]}")
 find_helper bscope.py || die "bscope.py not found on PATH or in $SELF_DIR"
 BSCOPE=("${HELPER[@]}")
+[ -n "$CLIENT" ] && BSCOPE+=(--client "$CLIENT")
 
 # ---------------------------------------------------------------- scan mode
 # Explicit flags win. Otherwise ask on an interactive terminal; fall back to the
@@ -574,6 +583,13 @@ fi
 OUT="${OUT:-.}"
 mkdir -p "$OUT" || die "Could not create output dir: $OUT"
 OUT=$(cd "$OUT" && pwd)
+
+# -c "Acme Corp" -> "_Acme_Corp", appended to the report file names
+CLIENT_TAG=""
+if [ -n "$CLIENT" ]; then
+  CLIENT_TAG=$(printf '%s' "$CLIENT" | tr -cs 'A-Za-z0-9' '_' | sed 's/^_*//; s/_*$//')
+  [ -n "$CLIENT_TAG" ] && CLIENT_TAG="_$CLIENT_TAG"
+fi
 
 # Each run gets its own BBOT folders (01_passive/passive_<RUN_ID>,
 # 03_active/active_<RUN_ID>). BBOT appends to an existing output.json, so
@@ -734,6 +750,10 @@ err ""
 LAND_GCP=""; [ "$GCP" = 1 ] && LAND_GCP="--gcp"
 LAND_CLIENT=(); [ -n "$CLIENT" ] && LAND_CLIENT=(--client "$CLIENT")
 LAND_ASSESSOR=(); [ -n "$ASSESSOR" ] && LAND_ASSESSOR=(--assessor "$ASSESSOR")
+# Client-name check: the seeds are the client's domains; -c and --name are
+# names a hostname of theirs may contain.
+LAND_NAMES=(--domain "$SEEDS"); [ -n "$CLIENT" ] && LAND_NAMES+=(--name "$CLIENT")
+for n in ${NAMES[@]+"${NAMES[@]}"}; do LAND_NAMES+=(--name "$n"); done
 
 if [ "$MODE" != active ]; then
 # ==================================================================
@@ -768,6 +788,18 @@ jq -r 'select(.type=="DNS_NAME") | .data' "$PASSIVE_JSON" \
   | tr 'A-Z' 'a-z' | sed 's/\.$//; s/^\*\.//' | awk 'NF && !seen[$0]++' | sort > "$ALL_HOSTS"
 HOST_COUNT=$(wc -l < "$ALL_HOSTS" | tr -d ' ')
 err "[+] Discovered $HOST_COUNT unique hostname(s) -> $ALL_HOSTS"
+# The same names with the BBOT module(s) that reported each one, for the
+# Source column of the scope report:  host <tab> module,module
+HOST_SOURCES="$OUT/all_hostnames_sources.tsv"
+jq -r 'select(.type=="DNS_NAME") | [.data, (.module // "")] | @tsv' "$PASSIVE_JSON" \
+  | awk -F'\t' '{
+      h = tolower($1); sub(/\.$/, "", h); sub(/^\*\./, "", h)
+      if (h == "") next
+      if (!(h in src)) { src[h] = ""; order[++n] = h }
+      if ($2 != "" && index("," src[h] ",", "," $2 ",") == 0) src[h] = src[h] (src[h] == "" ? "" : ",") $2
+    }
+    END { for (i = 1; i <= n; i++) print order[i] "\t" src[order[i]] }' \
+  | sort > "$HOST_SOURCES"
 # Leaked credentials (DeHashed). bscope shows them in the passive output.
 CRED_COUNT=$(jq -r 'select(.type=="PASSWORD" or .type=="HASHED_PASSWORD" or .type=="USERNAME") | .type' \
   "$PASSIVE_JSON" 2>/dev/null | wc -l | tr -d ' ')
@@ -781,12 +813,12 @@ fi
 # ==================================================================
 err ""
 err "### STEP 2/4  Scope verification (landlord.py)"
-LAND_JSON="$OUT/scope_check.json"
-LAND_XLSX="$OUT/scope_report.xlsx"
+LAND_JSON="$OUT/scope_check$CLIENT_TAG.json"
+LAND_XLSX="$OUT/scope_report$CLIENT_TAG.xlsx"
 # shellcheck disable=SC2086
-"${LANDLORD[@]}" "$ALL_HOSTS" "$SCOPE" $LAND_GCP \
+"${LANDLORD[@]}" "$HOST_SOURCES" "$SCOPE" $LAND_GCP \
   --json "$LAND_JSON" --xlsx "$LAND_XLSX" \
-  "${LAND_CLIENT[@]}" "${LAND_ASSESSOR[@]}" \
+  ${LAND_CLIENT[@]+"${LAND_CLIENT[@]}"} ${LAND_ASSESSOR[@]+"${LAND_ASSESSOR[@]}"} "${LAND_NAMES[@]}" \
   || die "landlord.py failed."
 err "[+] Scope report: $LAND_XLSX"
 err "[+] Classified data: $LAND_JSON"
@@ -796,11 +828,34 @@ INSCOPE_HOSTS="$OUT/inscope_hostnames.txt"
 python3 - "$LAND_JSON" > "$INSCOPE_HOSTS" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
-hosts = sorted({r["host"] for r in data.get("results", []) if r.get("category") == "scope"})
+# A hostname on an in-scope IP whose name isn't the client's (name_verified
+# false) is left out: on shared hosting it may be another company's site.
+hosts = sorted({r["host"] for r in data.get("results", [])
+                if r.get("category") == "scope" and r.get("name_verified") is not False})
 print("\n".join(hosts))
 PY
 INSCOPE_COUNT=$(awk 'NF' "$INSCOPE_HOSTS" | wc -l | tr -d ' ')
 err "[+] $INSCOPE_COUNT hostname(s) confirmed in scope -> $INSCOPE_HOSTS"
+
+# In-scope IP, but the hostname matches no -d domain and no client name. Not
+# scanned. Confirm each with the client, then add it to -d and rerun with
+# --resume. Tab-separated:  host <tab> in-scope IPs <tab> sources
+UNVERIFIED_HOSTS="$OUT/name_unverified_hosts.txt"
+python3 - "$LAND_JSON" > "$UNVERIFIED_HOSTS" <<'PY'
+import json, sys
+by_host = {}
+for r in json.load(open(sys.argv[1])).get("results", []):
+    if r.get("category") == "scope" and r.get("name_verified") is False:
+        by_host.setdefault(r["host"], (set(), r.get("sources") or []))[0].add(r["ip"])
+for host in sorted(by_host):
+    ips, srcs = by_host[host]
+    print("%s\t%s\t%s" % (host, ", ".join(sorted(ips)), ",".join(srcs)))
+PY
+UNVERIFIED_COUNT=$(awk 'NF' "$UNVERIFIED_HOSTS" | wc -l | tr -d ' ')
+if [ "$UNVERIFIED_COUNT" -gt 0 ]; then
+  err "[!] $UNVERIFIED_COUNT hostname(s) on in-scope IPs don't match the client's domains or name."
+  err "    NOT scanned until confirmed (add to -d, rerun with --resume) -> $UNVERIFIED_HOSTS"
+fi
 
 # Split hosts: an in-scope hostname that ALSO resolves to IPs outside the scope
 # file (often IPv6, a CDN, or a second site). The hostname is scanned, so traffic
@@ -864,7 +919,7 @@ fi
 # scope, or in a cloud provider's ranges). This is the list to hand the client
 # so they can confirm ownership and authorize (or exclude) each one. Written as
 # a formatted Excel workbook (with a plain-text IP list alongside).
-OOS_XLSX="$OUT/out_of_scope_for_client.xlsx"
+OOS_XLSX="$OUT/out_of_scope_for_client$CLIENT_TAG.xlsx"
 OOS_IPS="$OUT/out_of_scope_ips.txt"
 # In-scope IPs that at least one discovered hostname resolves to.
 INSCOPE_IPS_WITH_HOST="$OUT/inscope_ips_with_hostname.txt"
@@ -905,17 +960,31 @@ in_ips = {}
 for r in data.get("results", []):
     if r.get("category") == "scope":
         in_ips.setdefault(r["host"], []).append(r["ip"])
+# In-scope IP, but the hostname doesn't look like the client's: ask about it too.
+UNVERIFIED = "In-scope IP, name unverified"
+colors[UNVERIFIED] = "EF6C00"
 rows = {}
 for r in data.get("results", []):
     cat = r.get("category")
-    if cat in labels and r["host"] not in trusted:
+    if r["host"] in trusted:
+        continue
+    if cat in labels:
         rows.setdefault((r["host"], r["ip"]), (labels[cat], r.get("match", "")))
-def note(h):
+    elif cat == "scope" and r.get("name_verified") is False:
+        rows.setdefault((r["host"], r["ip"]), (UNVERIFIED, ""))
+unverified = {h for (h, _), (lbl, _) in rows.items() if lbl == UNVERIFIED}
+def note(h, lbl):
+    if lbl == UNVERIFIED:
+        return ("This IP is in scope, but the hostname does not match your domains or "
+                "name, and other companies' sites can share an IP. Is this hostname yours?")
     if h not in in_ips:
         return ""
+    if h in unverified:
+        return "Extra address for a hostname on in-scope IP %s that is awaiting your confirmation." \
+            % ", ".join(sorted(in_ips[h]))
     return ("Partly in scope: this host is being tested through in-scope IP %s. "
             "Is this extra address yours too?" % ", ".join(sorted(in_ips[h])))
-rows = sorted((h, ip, lbl, m, note(h)) for (h, ip), (lbl, m) in rows.items())
+rows = sorted((h, ip, lbl, m, note(h, lbl)) for (h, ip), (lbl, m) in rows.items())
 
 # bare out-of-scope IP list (easy to paste into a ticket)
 with open(ips_path, "w") as f:
@@ -953,7 +1022,8 @@ ws["A2"] = ("These hostnames point at your organization but resolve to IP addres
             "NOT in the agreed testing scope - they are hosted in a cloud provider or elsewhere. "
             "They have NOT been tested. Please confirm which are yours and whether we may test them. "
             "Rows marked 'Partly in scope' are an extra address for a hostname that also has an "
-            "address inside the scope.")
+            "address inside the scope. Rows marked 'In-scope IP, name unverified' are on an IP "
+            "you gave us, but the hostname does not look like yours.")
 ws["A2"].font = body; ws["A2"].alignment = wrap
 ws.merge_cells("A2:G2"); ws.row_dimensions[2].height = 60
 
@@ -1307,6 +1377,7 @@ if [ "$MODE" != active ]; then
   err "     Out-of-scope IPs only     : $OOS_IPS"
   [ "${TRUSTED_COUNT:-0}" -gt 0 ] && err "     Trusted seeds scanned     : $TRUSTED_EXTRA (client-authorized, off the scope IPs)"
   [ "${SPLIT_COUNT:-0}" -gt 0 ]   && err "     Partly in-scope hosts     : $SPLIT_HOSTS (also resolve outside scope)"
+  [ "${UNVERIFIED_COUNT:-0}" -gt 0 ] && err "     Name-unverified hosts     : $UNVERIFIED_HOSTS (in-scope IP, confirm the name)"
 fi
 err "   FOR YOUR SCANNERS (Nessus, nmap...):"
 err "     Targets, 1 per host (Nessus): $ACTIVE_TARGETS"
@@ -1323,7 +1394,11 @@ err "   RAW BBOT OUTPUT:"
 err "     Active                    : $ACTIVE_JSON"
 err "   NEXT:"
 err "     Reopen the dashboard any time: $RELAUNCH   (all runs: ${RUNS_LOG})"
-err "     Write the report             : report.py $ACTIVE_JSON -o client_report.html"
+if [ -n "$CLIENT" ]; then
+  err "     Write the report             : report.py $ACTIVE_JSON --client $(printf '%q' "$CLIENT") -o client_report$CLIENT_TAG.html"
+else
+  err "     Write the report             : report.py $ACTIVE_JSON -o client_report.html"
+fi
 err "==================================================================="
 
 if [ "$NO_SERVE" = 1 ]; then

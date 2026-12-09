@@ -25,8 +25,10 @@ scenario "passive + active (-y)" both
 recon -s scope_ips.txt -d domains.txt -c "Smoke Client" -a "Tester" -y --no-serve --no-tmux
 check "exits 0" rc_is 0
 check "BBOT ran passive then active" lines bbot_calls.log 2
-check "scope report written" test -s scope_report.xlsx
-check "out-of-scope workbook written" test -s out_of_scope_for_client.xlsx
+check "scope report written, named for the client" test -s scope_report_Smoke_Client.xlsx
+check "out-of-scope workbook written, named for the client" test -s out_of_scope_for_client_Smoke_Client.xlsx
+check "hostname sources recorded" has all_hostnames_sources.tsv "8.8.8.8	crt"
+check "seed hostname passes the name check" lines name_unverified_hosts.txt 0
 check "localhost confirmed in scope" has inscope_hostnames.txt localhost
 check "8.8.8.8 listed out of scope" has out_of_scope_ips.txt 8.8.8.8
 check "active targets: hostname + bare in-scope IP" has active_targets.txt 10.0.0.5

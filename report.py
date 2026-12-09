@@ -307,7 +307,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("infile", help="BBOT results file (output.json / .ndjson / .csv)")
-    p.add_argument("-o", "--out", help="output file (default: report.html or report.md)")
+    p.add_argument("-o", "--out", help="output file (default: report.html or report.md, "
+                   "with the --client name added, e.g. report_Acme_Corp.html)")
     p.add_argument("--format", choices=["html", "md"], default="html")
     p.add_argument("--state", help="bscope triage file (default: <infile>.bscope.json)")
     p.add_argument("--client", default="", help="client name on the report")
@@ -343,12 +344,13 @@ def main():
     state = load_state(state_path)
     rows = collect(events, state, include)
 
+    tag = re.sub(r"[^A-Za-z0-9]+", "_", args.client).strip("_")
+    default_out = "report%s.%s" % ("_" + tag if tag else "", args.format)
     if args.format == "html":
         text = render_html(rows, args.client, args.assessor)
-        out = args.out or "report.html"
     else:
         text = render_md(rows, args.client, args.assessor)
-        out = args.out or "report.md"
+    out = args.out or default_out
     with open(out, "w", encoding="utf-8") as f:
         f.write(text)
 
