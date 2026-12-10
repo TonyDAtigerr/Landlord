@@ -20,7 +20,7 @@ scope.
 | Tool | What it does |
 | --- | --- |
 | `recon.sh` | Runs the whole pipeline end to end. |
-| `landlord.py` | Resolves hostnames and sorts each IP into in scope, cloud (Azure/AWS/GCP), out of scope, or unresolved. Writes the client's Excel scope report. |
+| `landlord.py` | Resolves hostnames and sorts each IP into in scope, cloud (Azure/AWS/GCP), out of scope, or unresolved, and flags in-scope hostnames that don't look like the client's. Writes the client's Excel scope report. |
 | `bscope.py` | Local web dashboard for triaging BBOT findings, with assets, URLs, emails and screenshots. Exports to Markdown, CSV, JSON and Excel. |
 | `report.py` | Turns the findings you triaged in bscope into an HTML or Markdown client report, with a Description / Attack Scenario / Remediation writeup for common finding types. |
 
@@ -131,7 +131,8 @@ marked **Name unverified**:
 - `out_of_scope_for_client.xlsx` lists it as "In-scope IP, name unverified" so
   the client can say whether it's theirs.
 - It is **not** actively scanned. It's listed in `name_unverified_hosts.txt`
-  with its IPs and sources. The IP itself is still scanned.
+  with its IPs and sources. The IP itself is still scanned, by address, like
+  an in-scope IP with no hostname.
 
 To confirm one, check its TLS certificate and WHOIS, or just ask the client.
 If it is theirs, add it (or its parent domain) to `-d` and rerun with
@@ -258,7 +259,7 @@ Run everything from your engagement folder. All output lands there (or in
 
 # 4. Write the report from your triage (recon.sh prints this path at the end)
 ./report.py 03_active/active_<RUN_ID>/output.json \
-    --client "Client Name" --assessor "Your Company" -o client_report.html
+    --client "Client Name" --assessor "Your Company" -o client_report_Client_Name.html
 ```
 
 `recon.sh` asks which mode to run (passive only, passive + active, or active
@@ -307,7 +308,8 @@ DNS lookups, so the IPs are current), shows the usual summary and asks before
 the active scan. The active scan gets a new run ID. Leave out the run ID to
 resume the newest passive run. Give the same `-s` and `-d` as the original
 run, and add any active-scan options you want (`--light`, `--trust-seeds`,
-`--deep`).
+`--deep`). Adding a domain to `-d` is fine, for example a
+[name-unverified host](#name-unverified-hosts) the client confirmed.
 
 ### Pick your starting point
 
@@ -353,7 +355,7 @@ vim domains.txt affiliate_root_domains.txt crtsh_candidates.txt  # 2. review the
   -c "Acme Corp" -a "Our Company"                                # 5. scan + triage
 ./bscope.sh                                                      # reopen triage if needed
 ../Landlord/report.py 03_active/active_<RUN_ID>/output.json \
-  --client "Acme Corp" --assessor "Our Company" -o client_report.html   # 6. report
+  --client "Acme Corp" --assessor "Our Company" -o client_report_Acme_Corp.html   # 6. report
 ```
 
 ---
@@ -598,12 +600,11 @@ landlord.py hostnames.txt scope.txt \
 - `--domain` (a domain or a file of them) and `--name` turn on the name check:
   an in-scope hostname outside those domains that doesn't contain a client name
   is marked **Name unverified** and gets its own console section.
-
 - `--json` is what step 2 reads. `--xlsx` is the report for the client.
 - `--gcp` adds Google Cloud ranges. `--refresh` re-downloads the cloud ranges
   (they're cached for 7 days).
 - The console lists every host under IN SCOPE, each cloud provider, OUT OF
-  SCOPE and DID NOT RESOLVE.
+  SCOPE, PARTLY IN SCOPE, IN SCOPE BY IP, NAME UNVERIFIED and DID NOT RESOLVE.
 
 Send anything out of scope or in a cloud range to the client before you touch it.
 
@@ -1002,15 +1003,21 @@ PY
 ```
 
 **2d. The report.** `scope_report.xlsx` has a **Summary** (counts and a pie
-chart), **Hosts** (hostname, IP, classification, and an In Scope verdict of
-Yes, No, Review (cloud) or Unresolved), **Cloud Services** (hosts grouped by
-provider service), and **Methodology**. The raw data is in `scope_check.json`:
-`{"results": [{"host", "ip", "category", "match"}], "unresolved": [...]}`.
+chart), **Hosts** (hostname, IP, classification, an In Scope verdict of Yes,
+No, Review (cloud), Unresolved, Partly in scope or Name unverified, provider
+service, Source and Notes), **Cloud Services** (hosts grouped by provider
+service), and **Methodology**. The raw data is in `scope_check.json`:
+`{"results": [{"host", "ip", "category", "match", "name_verified", "sources"}],
+"unresolved": [...], "unresolved_sources": {...}}`.
 
 </details>
 
 <details>
 <summary><b>3. Build the target lists</b></summary>
+
+This short version skips landlord's name check: before scanning, remove any
+name in `inscope_hostnames.txt` that isn't the client's (see
+[Name-unverified hosts](#name-unverified-hosts)).
 
 ```bash
 cut -d' ' -f2 class_scope.txt | sort -u > inscope_hostnames.txt

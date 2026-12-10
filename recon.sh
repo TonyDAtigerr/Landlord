@@ -14,8 +14,10 @@
 #   * active    - skip discovery/scope-check and actively scan the seeds + scope
 #                 directly, confined by the scope file and BBOT --strict-scope
 #
-# Every host that gets actively scanned has first been confirmed in scope by
-# landlord.py. Out-of-scope and cloud-provider hosts are reported, never touched.
+# In passive + active mode, every host that gets actively scanned has first been
+# confirmed in scope by landlord.py. Out-of-scope, cloud-provider and
+# name-unverified hosts are reported, not scanned (only --trust-seeds adds the
+# client's own -d domains outside the scope IPs).
 #
 # Seed prep (step 0, only IPs to start from):
 #   Run with -s and no -d. BBOT pulls every hostname it can find for the scope
@@ -32,7 +34,8 @@
 #   ./recon.sh -s scope_ips.txt                 # seed prep: IPs -> domains
 #
 # Required:
-#   -s FILE         authorized scope: IPs, CIDRs, a-b ranges (landlord + BBOT scope)
+#   -s FILE         authorized scope: IPs, CIDRs, a-b ranges or hostnames
+#                   (landlord + BBOT scope)
 #   -d FILE|DOMAIN  seed domains: a file (one per line) or a literal domain.
 #                   Repeatable; mix files and domains freely. Leave out to run
 #                   seed prep (step 0) instead of the pipeline.
@@ -921,13 +924,16 @@ fi
 # a formatted Excel workbook (with a plain-text IP list alongside).
 OOS_XLSX="$OUT/out_of_scope_for_client$CLIENT_TAG.xlsx"
 OOS_IPS="$OUT/out_of_scope_ips.txt"
-# In-scope IPs that at least one discovered hostname resolves to.
+# In-scope IPs that at least one scanned hostname resolves to. Name-unverified
+# hostnames don't count: an IP whose only names are unverified is scanned by
+# IP, like an IP with no hostname (the IP is authorized, the names aren't).
 INSCOPE_IPS_WITH_HOST="$OUT/inscope_ips_with_hostname.txt"
 python3 - "$LAND_JSON" > "$INSCOPE_IPS_WITH_HOST" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 ips = sorted({r["ip"] for r in data.get("results", [])
-              if r.get("category") == "scope" and r.get("ip")})
+              if r.get("category") == "scope" and r.get("ip")
+              and r.get("name_verified") is not False})
 print("\n".join(ips))
 PY
 # In-scope IPs that NO discovered hostname points at. These still get scanned -

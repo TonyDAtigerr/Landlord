@@ -59,6 +59,12 @@ For every hostname or IP the operator is considering acting on, work through
 the scenarios below until one matches. Report what you ran, what came back,
 how you interpreted it, and what the operator should do next.
 
+Landlord's own In Scope column uses Yes, No, Review (cloud), Unresolved,
+Partly in scope and Name unverified. Labels from the scenarios below
+("stale (NXDOMAIN)", "internal-only", "wildcard-enabled" and so on) are notes
+the operator adds in the Notes column. For example, a hostname Landlord marks
+Unresolved becomes "stale (NXDOMAIN)" once Scenario 2 confirms it.
+
 Always start here:
 
 ```
@@ -350,8 +356,9 @@ the IP.
 client names (`-c`, `--name`), it marks these rows **Name unverified** in
 the scope report, lists them as "In-scope IP, name unverified" on the
 out-of-scope client workbook, writes them to `name_unverified_hosts.txt`,
-and leaves them out of the active scan. Your job is to help the operator
-confirm or reject each one.
+and leaves them out of the active scan. The in-scope IP is still scanned by
+address, because the IP itself was authorized. Your job is to help the
+operator confirm or reject each hostname.
 
 **Next steps (verify before scanning):**
 
