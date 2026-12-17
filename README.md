@@ -273,8 +273,9 @@ Run everything from your engagement folder. All output lands there (or in
 #    scope_ips.txt : authorized IPs, CIDRs or a-b ranges, one per line
 #    domains.txt   : the client's root domains, one per line
 
-# 2. Run the pipeline
-./recon.sh -s scope_ips.txt -d domains.txt -c "Client Name" -a "Your Company"
+# 2. Run the pipeline (-c is the client's full name, --short-name the
+#    abbreviation or acronym they go by; both feed the client-name check)
+./recon.sh -s scope_ips.txt -d domains.txt -c "Client Name" --short-name CN -a "Your Company"
 
 # 3. Triage in the dashboard it opens (http://127.0.0.1:7373).
 #    Closed it? Reopen it with:
