@@ -15,8 +15,10 @@ whitespace and a comma-separated list of the sources it came from
 Scope file accepts CIDRs, single IPs, ranges (a.b.c.d-a.b.c.e), hostnames,
 blank lines and '#' comments.
 
-With --domain and/or --name, an in-scope hostname that is not under a client
-domain and does not contain a client name is marked "Name unverified": its IP
+With --domain, --name and/or --short-name, an in-scope hostname that is not
+under a client domain and matches no client-name pattern (built from the long
+name, short name and domains: see name_patterns, or run --show-patterns) is
+marked "Name unverified": its IP
 is in scope, but shared hosting, CDNs and WAFs put other companies' sites on
 the same IP, so the hostname must be confirmed before it is tested.
 """
@@ -226,44 +228,211 @@ def _squash(text):
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def name_keywords(names, domains):
-    """Build the client-name keywords a hostname may contain.
+def _words(text):
+    """Lowercase words of a name: letters and digits, '&' and apostrophes dropped."""
+    return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("&", " "))
 
-    Each --name value counts whole ("Acme Corp" -> "acmecorp"), as does
-    the first label of each client domain ("acmecorp.com" -> "acmecorp").
-    Keywords shorter than 4 characters would match too much and are dropped.
+
+# Words that say what kind of company it is, not which one. They are stripped
+# from client names and domain labels to find the distinctive core:
+# "Acme Widget Corporation" -> "acmewidget", "acmecorp.com" -> "acme".
+LEGAL_WORDS = {
+    "inc", "incorporated", "llc", "llp", "lp", "ltd", "limited", "plc", "corp",
+    "corporation", "co", "company", "gmbh", "ag", "sa", "sas", "srl", "bv", "nv",
+    "pty", "pllc", "pc", "kg", "oy", "ab", "as",
+}
+FILLER_WORDS = {"the", "and", "of", "for", "a", "an"}
+GENERIC_WORDS = LEGAL_WORDS | FILLER_WORDS | {
+    "group", "holdings", "holding", "international", "intl", "global", "worldwide",
+    "enterprises", "enterprise", "partners", "associates", "solutions", "services",
+    "systems", "technologies", "technology", "tech", "software", "labs", "lab",
+    "research", "consulting", "networks", "network", "industries", "brands",
+    "usa", "us", "america", "na", "hq", "online", "digital", "cloud",
+}
+# Common first words that say nothing about which company it is: "American",
+# "National", "First" alone would match other companies' hostnames.
+COMMON_FIRST_WORDS = {
+    "american", "national", "first", "united", "general", "north", "south", "east",
+    "west", "central", "pacific", "atlantic", "new", "best", "smart", "blue", "red",
+    "green", "star", "city", "state", "bank", "capital", "premier", "advanced",
+    "applied", "integrated", "standard", "universal", "royal", "great", "metro",
+}
+# Affixes stripped from domain labels: getacme.com, acmeapp.com, acmecorp.com.
+# Three characters or more only: "co", "as" or "my" would cut real words
+# ("texas" -> "tex", "mystic" -> "stic").
+DOMAIN_PREFIXES = ("get", "try", "use", "join", "hello")
+DOMAIN_SUFFIXES = tuple(sorted({w for w in GENERIC_WORDS - FILLER_WORDS if len(w) >= 3}
+                               | {"app", "web", "site"}, key=len, reverse=True))
+# Two-label public suffixes, so "acme.co.uk" yields "acme" and not "co"
+TWO_LEVEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "me.uk", "com.au", "net.au",
+    "org.au", "co.nz", "org.nz", "co.jp", "ne.jp", "co.za", "com.br", "com.mx", "co.in",
+    "com.sg", "com.cn", "com.hk", "co.kr", "com.tr", "com.ar", "co.il", "com.my", "co.id",
+}
+# A pattern this long is distinctive enough to match anywhere in a hostname
+# ("acmewidget" in "eu-acmewidget-portal.example"). A shorter one, and any
+# first-word or acronym pattern, must start a word of the hostname ("acme"
+# matches "acme-vpn" and "acmeportal", but not "pacmetrics"); under 3
+# characters a pattern is dropped.
+CONTAINS_MIN = 5
+TOKEN_MIN = 3
+
+
+def registrable_label(domain):
+    """The label that names the organization: "acme" from "portal.acme.co.uk"."""
+    labels = domain.lower().rstrip(".").split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in TWO_LEVEL_SUFFIXES:
+        return labels[-3]
+    return labels[-2] if len(labels) >= 2 else labels[0]
+
+
+def strip_domain_affixes(label):
+    """Strip generic prefixes / suffixes from a domain label, repeatedly.
+
+    "getacmecorp" -> "acme", "acme-group" -> "acme". Returns the squashed core,
+    which may equal the squashed label when nothing generic is attached.
     """
-    words = {_squash(n) for n in names or []}
-    words |= {_squash(d.split(".")[0]) for d in domains if d.split(".")[0] != "www"}
-    return {w for w in words if len(w) >= 4}
+    core = _squash(label)
+    changed = True
+    while changed:
+        changed = False
+        for suf in DOMAIN_SUFFIXES:
+            if core.endswith(suf) and len(core) - len(suf) >= TOKEN_MIN:
+                core, changed = core[:-len(suf)], True
+                break
+        for pre in DOMAIN_PREFIXES:
+            if core.startswith(pre) and len(core) - len(pre) >= TOKEN_MIN:
+                core, changed = core[len(pre):], True
+                break
+    return core
 
 
-def name_matches(host, domains, keywords):
-    """True if host is (under) a client domain, contains a client keyword, or is an IP."""
+def name_patterns(names=None, domains=None, short_names=None):
+    """Build the client-name patterns a hostname is checked against.
+
+    Returns {pattern: (origin, mode)}: origin says where it came from (shown
+    in the report so the operator can see why a hostname passed), mode is
+    "anywhere" or "word-start" (see name_match). From each:
+
+      long name  (-c / --name, "Acme Widget Corporation")
+        whole name           acmewidgetcorporation
+        without generic words acmewidget     (Corporation, Group, Inc, ...)
+        first distinctive word acme          (word-start only; not "American"...)
+        acronym              awc             (word-start only)
+      short name (--short-name, "AWC")
+        as given             awc
+      domain     (-d, "getacmecorp.co.uk")
+        organization label   getacmecorp
+        without affixes      acme            (get-, -corp, -group, ...; word-start only)
+
+    Patterns of CONTAINS_MIN+ characters match anywhere in the hostname;
+    shorter ones, first words and acronyms must start a word of it.
+    """
+    out = {}
+
+    def add(pat, origin, word_only=False):
+        if len(pat) < TOKEN_MIN or pat.isdigit() or pat in GENERIC_WORDS:
+            return
+        mode = "word-start" if word_only or len(pat) < CONTAINS_MIN else "anywhere"
+        if pat in out and out[pat][1] == "anywhere":
+            return            # already matched more broadly
+        if pat not in out or mode == "anywhere":
+            out[pat] = (origin, mode)
+
+    # Short names first, so a pattern the operator gave is labelled as theirs
+    for name in short_names or []:
+        tag = "short name '%s'" % name.strip()
+        add(_squash(name), tag)
+        core = [w for w in _words(name) if w not in GENERIC_WORDS]
+        if core:
+            add("".join(core), tag)
+    for name in names or []:
+        words = _words(name)
+        if not words:
+            continue
+        tag = "name '%s'" % name.strip()
+        add("".join(words), tag)
+        core = [w for w in words if w not in GENERIC_WORDS]
+        if core:
+            add("".join(core), tag + " without generic words")
+            if len(core) >= 2 and core[0] not in COMMON_FIRST_WORDS:
+                add(core[0], tag + " first word", word_only=True)
+        named = [w for w in words if w not in FILLER_WORDS]
+        for ws in (named, [w for w in named if w not in LEGAL_WORDS], core):
+            if len(ws) >= 2:
+                add("".join(w[0] for w in ws), tag + " acronym", word_only=True)
+    for d in sorted(domains or []):
+        if all(p.isdigit() for p in d.split(".")):
+            continue          # an IP in the seeds list
+        label = registrable_label(d)
+        tag = "domain %s" % d
+        add(_squash(label), tag)
+        core = strip_domain_affixes(label)
+        if core != _squash(label):
+            add(core, tag + " without generic affixes", word_only=True)
+    return out
+
+
+def name_match(host, domains, patterns):
+    """Why host counts as the client's, or None if nothing matches.
+
+    Returns "IP address", "under <domain>" or "'<pattern>' (<origin>)".
+    """
     try:
         IPAddress(host)
-        return True
+        return "IP address"
     except (AddrFormatError, ValueError):
         pass
-    if any(host == d or host.endswith("." + d) for d in domains):
-        return True
+    host = host.lower().rstrip(".")
+    for d in sorted(domains or [], key=len, reverse=True):
+        if host == d or host.endswith("." + d):
+            return "under %s" % d
     squashed = _squash(host)
-    return any(k in squashed for k in keywords)
+    words = re.findall(r"[a-z]+|[0-9]+", host)
+    # Longest pattern first, so the most specific reason is reported
+    for pat in sorted(patterns, key=lambda p: (-len(p), p)):
+        origin, mode = patterns[pat]
+        if mode == "anywhere":
+            hit = pat in squashed
+        else:
+            hit = any(w.startswith(pat) for w in words)
+        if hit:
+            return "'%s' (%s)" % (pat, origin)
+    return None
 
 
-def mark_names(results, domains, keywords):
-    """Set r["name_verified"] on every row; return the set of unverified hosts.
+def name_matches(host, domains, patterns):
+    """True if host is (under) a client domain, matches a client name pattern, or is an IP."""
+    return name_match(host, domains, patterns) is not None
+
+
+def print_patterns(domains, patterns):
+    """Print the client domains and name patterns the name check uses."""
+    print("CLIENT NAME CHECK  [%d domain(s), %d pattern(s)]" % (len(domains), len(patterns)))
+    print("*" * 60)
+    for d in sorted(domains):
+        print("  %-28s %s" % ("*." + d, "client domain (and the domain itself)"))
+    for pat in sorted(patterns, key=lambda p: (-len(p), p)):
+        origin, mode = patterns[pat]
+        how = "anywhere in the hostname" if mode == "anywhere" else "at the start of a word"
+        print("  %-28s %s; %s" % (pat, how, origin))
+
+
+def mark_names(results, domains, patterns):
+    """Set r["name_verified"] and r["name_match"] on every row; return the unverified hosts.
 
     Only rows in the agreed scope are checked: the IP is the client's, but the
     hostname may belong to another tenant on the same shared IP. Without any
-    domains or keywords nothing is checked and name_verified is None.
+    domains or patterns nothing is checked and name_verified is None.
     """
     unverified = set()
     for r in results:
-        if not (domains or keywords) or r["category"] != "scope":
+        r["name_match"] = None
+        if not (domains or patterns) or r["category"] != "scope":
             r["name_verified"] = None
             continue
-        r["name_verified"] = name_matches(r["host"], domains, keywords)
+        r["name_match"] = name_match(r["host"], domains, patterns)
+        r["name_verified"] = r["name_match"] is not None
         if not r["name_verified"]:
             unverified.add(r["host"])
     return unverified
@@ -425,6 +594,10 @@ def export_xlsx(path, results, unresolved, client=None, assessor=None, sources=N
         if r.get("name_verified") is False:
             st = "Name unverified"
             notes.append(NAME_NOTE)
+        elif r.get("name_match", "") and r["name_match"].startswith("'"):
+            # Verified by a name pattern rather than a client domain: say which,
+            # so a loose match can be spotted before the host is tested.
+            notes.append("Client name match: %s." % r["name_match"])
         vals = [r["host"], r["ip"], "IPv6" if ":" in r["ip"] else "IPv4",
                 CATEGORY_LABELS[r["category"]], st,
                 r["match"] if r["category"] != "scope" else "", source(r["host"]), " ".join(notes)]
@@ -598,8 +771,8 @@ def main():
     """Parse arguments, classify every host, print the report and write the exports."""
     ap = argparse.ArgumentParser(prog="landlord", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version="landlord " + __version__)
-    ap.add_argument("hostnames", help="file with one hostname (or IP) per line, optionally followed by its sources")
-    ap.add_argument("scope", help="scope file: CIDRs, IPs, ranges, hostnames")
+    ap.add_argument("hostnames", nargs="?", help="file with one hostname (or IP) per line, optionally followed by its sources")
+    ap.add_argument("scope", nargs="?", help="scope file: CIDRs, IPs, ranges, hostnames")
     ap.add_argument("--azure-cloud", choices=["public", "gov", "both", "none"], default="public")
     ap.add_argument("--azure-file", help="use a locally downloaded ServiceTags JSON instead of fetching")
     ap.add_argument("--no-aws", action="store_true")
@@ -614,10 +787,25 @@ def main():
                     help="client domain, or a file of them (repeatable); in-scope hostnames "
                          "outside these and not matching --name are marked 'Name unverified'")
     ap.add_argument("--name", action="append", metavar="NAME",
-                    help="client name a hostname may contain, e.g. 'Acme Corp' (repeatable)")
+                    help="client's full or brand name, e.g. 'Acme Widget Corporation' (repeatable). "
+                         "Variants are derived: without Corp/Group/Inc..., first word, acronym")
+    ap.add_argument("--short-name", action="append", metavar="NAME",
+                    help="client's short name, acronym or ticker, e.g. 'AWC' (repeatable). "
+                         "Under 5 characters it must start a word of the hostname")
+    ap.add_argument("--show-patterns", action="store_true",
+                    help="print the client-name patterns built from --domain / --name / "
+                         "--short-name, then exit")
     ap.add_argument("--assessor", help="assessor / company name shown on the Summary tab")
     ap.add_argument("-q", "--quiet", action="store_true", help="suppress console report")
     args = ap.parse_args()
+
+    domains = load_domains(args.domain)
+    patterns = name_patterns(args.name, domains, args.short_name)
+    if args.show_patterns:
+        print_patterns(domains, patterns)
+        return
+    if not (args.hostnames and args.scope):
+        ap.error("the hostnames and scope files are required")
 
     # ---- Build range indexes ---------------------------------------------------
     indexes = [RangeIndex("scope", load_scope(args.scope))]
@@ -662,8 +850,7 @@ def main():
                     break  # first index wins: explicit scope beats cloud ranges
             results.append(row)
     split = mark_split(results)
-    domains = load_domains(args.domain)
-    unverified = mark_names(results, domains, name_keywords(args.name, domains))
+    unverified = mark_names(results, domains, patterns)
 
     # ---- Output ------------------------------------------------------------------
     if not args.quiet:
@@ -690,6 +877,15 @@ def main():
             for o in split[h]["other"]:
                 print("%-45s   other: %s  %s %s" % ("", o["ip"], o["category"], o["match"]))
         print()
+        if domains or patterns:
+            print_patterns(domains, patterns)
+            print()
+            print("IN SCOPE BY CLIENT NAME PATTERN (not under a client domain: check the match)")
+            print("*" * 60)
+            for r in results:
+                if r["category"] == "scope" and (r.get("name_match") or "").startswith("'"):
+                    print("%-45s %-40s %s" % (r["host"], r["ip"], r["name_match"]))
+            print()
         print("IN SCOPE BY IP, NAME UNVERIFIED (confirm before testing)  [%d]" % len(unverified))
         print("*" * 60)
         for r in results:
@@ -710,7 +906,7 @@ def main():
     if args.csv:
         with open(args.csv, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=["host", "ip", "category", "match", "split",
-                                              "name_verified", "sources"])
+                                              "name_verified", "name_match", "sources"])
             w.writeheader()
             for r in results:
                 w.writerow(dict(r, sources=";".join(r["sources"])))

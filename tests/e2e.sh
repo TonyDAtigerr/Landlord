@@ -47,8 +47,11 @@ check "no outside-scope warning without such names" hasnt out.log "NOT on the sc
 
 scenario "seed-domain names outside the scope IPs" outside
 printf 'localhost\nacmecorp.example\n' > domains.txt
-recon -s scope_ips.txt -d domains.txt -y --no-serve --no-tmux --passive-only
+recon -s scope_ips.txt -d domains.txt -c "Acme Widget Corporation" --short-name AWX \
+  -y --no-serve --no-tmux --passive-only
 check "exits 0" rc_is 0
+check "--short-name reaches landlord" has out.log "short name 'AWX'"
+check "long-name variants built" has out.log "name 'Acme Widget Corporation' without generic words"
 check "seed-domain name outside scope goes to landlord" has all_hostnames.txt "app.acmecorp.example"
 check "its source is kept" has all_hostnames_sources.tsv "app.acmecorp.example	crt"
 check "provider name still dropped" hasnt all_hostnames.txt "edge.cdnprovider.example"

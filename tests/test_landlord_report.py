@@ -82,8 +82,9 @@ class LandlordTests(unittest.TestCase):
 
     def test_name_check(self):
         domains = {"acmecorp.com"}
-        kw = landlord.name_keywords(["Acme Corp"], domains)
-        self.assertEqual(kw, {"acmecorp"})
+        kw = landlord.name_patterns(["Acme Corp"], domains)
+        self.assertEqual(kw["acmecorp"][1], "anywhere")
+        self.assertEqual(kw["acme"][1], "word-start")
         rows = [{"host": h, "ip": "203.0.113.10", "category": "scope", "match": ""} for h in (
             "portal.acmecorp.com", "acmecorp.com", "acmecorp-cdn.net",
             "www.othertenant.example", "app1.prod.waf-vendor.example")]
@@ -94,7 +95,78 @@ class LandlordTests(unittest.TestCase):
         self.assertIsNone(rows[5]["name_verified"])     # out of scope: not checked
         self.assertTrue(rows[6]["name_verified"])       # bare IP: nothing to check
         # no domains or names given: nothing is checked
-        self.assertEqual(landlord.mark_names(rows, set(), set()), set())
+        self.assertEqual(landlord.mark_names(rows, set(), {}), set())
+
+    def test_name_patterns_long_short_and_domain(self):
+        pats = landlord.name_patterns(["Acme Widget Corporation"],
+                                      {"getacmewidgetcorp.co.uk", "portal.acmetools.example"},
+                                      ["AWX"])
+        self.assertEqual(pats["acmewidgetcorporation"][1], "anywhere")    # whole long name
+        self.assertEqual(pats["acmewidget"][1], "anywhere")               # without "Corporation"
+        self.assertEqual(pats["acme"][1], "word-start")                   # first word
+        self.assertEqual(pats["awc"][1], "word-start")                    # acronym
+        self.assertIn("short name", pats["awx"][0])                       # operator's own
+        self.assertIn("getacmewidgetcorp", pats)                          # label of a .co.uk
+        self.assertIn("acmetools", pats)                                  # label, not "portal"
+        self.assertNotIn("portal", pats)
+        self.assertNotIn("co", pats)
+        # generic words alone are never patterns
+        self.assertFalse(set(pats) & landlord.GENERIC_WORDS)
+
+    def test_domain_affixes_stripped(self):
+        self.assertEqual(landlord.strip_domain_affixes("getacmecorp"), "acme")
+        self.assertEqual(landlord.strip_domain_affixes("acme-group"), "acme")
+        self.assertEqual(landlord.strip_domain_affixes("acmeapp"), "acme")
+        self.assertEqual(landlord.strip_domain_affixes("acme"), "acme")
+        # never stripped below 3 characters, never by a 2-letter affix
+        self.assertEqual(landlord.strip_domain_affixes("abcorp"), "abcorp")
+        self.assertEqual(landlord.strip_domain_affixes("texas"), "texas")
+        self.assertEqual(landlord.strip_domain_affixes("mystic"), "mystic")
+        self.assertEqual(landlord.registrable_label("a.b.acme.co.uk"), "acme")
+        self.assertEqual(landlord.registrable_label("www.acme.com"), "acme")
+
+    def test_common_first_word_is_not_a_pattern(self):
+        pats = landlord.name_patterns(["American Widget Co"], set())
+        self.assertNotIn("american", pats)
+        self.assertIn("americanwidget", pats)
+
+    def test_name_match_boundaries(self):
+        pats = landlord.name_patterns(["Acme Corp"], {"acmecorp.com"}, ["AWX"])
+        m = lambda h: landlord.name_match(h, {"acmecorp.com"}, pats)   # noqa: E731
+        self.assertEqual(m("vpn.acmecorp.com"), "under acmecorp.com")
+        self.assertIn("'acmecorp'", m("eu-acmecorp-portal.example"))  # long: anywhere
+        self.assertIn("'acme'", m("acme-vpn.hosting.example"))         # word start
+        self.assertIn("'acme'", m("acmeportal.example"))               # prefix of a word
+        self.assertIn("'acme'", m("shop2.acme.example"))
+        self.assertIn("'awx'", m("awx-mail.example"))
+        self.assertIsNone(m("pacmetrics.example"))                      # inside a word
+        self.assertIsNone(m("guardacme.example"))
+        self.assertIsNone(m("www.othertenant.example"))
+        self.assertEqual(m("203.0.113.10"), "IP address")
+
+    def test_pattern_match_noted_in_xlsx(self):
+        rows = [{"host": "acme-vpn.hosting.example", "ip": "10.0.0.1", "category": "scope",
+                 "match": "x", "name_verified": True, "name_match": "'acme' (short name 'Acme')"}]
+        landlord.mark_split(rows)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "o.xlsx")
+        landlord.export_xlsx(p, rows, [])
+        ws = openpyxl.load_workbook(p)["Hosts"]
+        head = [c.value for c in ws[1]]
+        row = list(ws.iter_rows(min_row=2, values_only=True))[0]
+        self.assertIn("Client name match: 'acme'", row[head.index("Notes")])
+
+    def test_show_patterns(self):
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "landlord.py"), "--show-patterns",
+                            "--name", "Acme Widget Corporation", "--short-name", "AWX",
+                            "--domain", "acmecorp.com"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = r.stdout.decode(errors="replace")
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("*.acmecorp.com", out)
+        self.assertIn("acmewidget", out)
+        self.assertIn("at the start of a word", out)
 
     def test_xlsx_source_column_and_unverified_status(self):
         rows = [{"host": "a.example.com", "ip": "10.0.0.1", "category": "scope", "match": "x",

@@ -49,7 +49,13 @@
 #   --name WORD     another client name or brand a hostname may contain
 #                   (repeatable). An in-scope hostname outside the -d domains
 #                   that contains neither this nor the -c name is marked
-#                   "Name unverified" and is NOT actively scanned
+#                   "Name unverified" and is NOT actively scanned. Variants
+#                   are derived from -c / --name and the -d domains: without
+#                   Corp/Group/Inc..., the first word, the acronym, the domain
+#                   label without get-/-corp/-hq... (landlord --show-patterns)
+#   --short-name W  the client's short name, acronym or ticker (repeatable).
+#                   Under 5 characters it must start a word of the hostname
+#                   ("ACME" matches acme-vpn and acmeportal, not pacmetrics)
 #   -a "Name"       assessor/company name for the landlord report
 #   --gcp           also classify Google Cloud ranges in landlord
 #   --trust-seeds   the client authorized the -d domains themselves: actively scan
@@ -103,7 +109,7 @@
 set -o pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-SCOPE="" ; OUT="" ; CLIENT="" ; ASSESSOR="" ; GCP=0 ; NAMES=()
+SCOPE="" ; OUT="" ; CLIENT="" ; ASSESSOR="" ; GCP=0 ; NAMES=() ; SHORT_NAMES=()
 PASSIVE_ONLY=0 ; ACTIVE_ONLY=0 ; MODE="" ; NO_SERVE=0 ; YES=0 ; DNS_QPS=500 ; BSCOPE_PORT=7373
 DEEP=0 ; SECRETS="" ; TRUST_SEEDS=0
 # Standard active scan: solid coverage without the loudest modules.
@@ -161,6 +167,7 @@ while [ $# -gt 0 ]; do
     -o) OUT=$2; shift 2 ;;
     -c) CLIENT=$2; shift 2 ;;
     --name) NAMES+=("$2"); shift 2 ;;
+    --short-name) SHORT_NAMES+=("$2"); shift 2 ;;
     -a) ASSESSOR=$2; shift 2 ;;
     --gcp) GCP=1; shift ;;
     --trust-seeds) TRUST_SEEDS=1; shift ;;
@@ -757,6 +764,7 @@ LAND_ASSESSOR=(); [ -n "$ASSESSOR" ] && LAND_ASSESSOR=(--assessor "$ASSESSOR")
 # names a hostname of theirs may contain.
 LAND_NAMES=(--domain "$SEEDS"); [ -n "$CLIENT" ] && LAND_NAMES+=(--name "$CLIENT")
 for n in ${NAMES[@]+"${NAMES[@]}"}; do LAND_NAMES+=(--name "$n"); done
+for n in ${SHORT_NAMES[@]+"${SHORT_NAMES[@]}"}; do LAND_NAMES+=(--short-name "$n"); done
 
 if [ "$MODE" != active ]; then
 # ==================================================================

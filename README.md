@@ -122,10 +122,9 @@ hosting, a WAF or CDN front door, virtual hosting), and passive sources report
 every name they ever saw on it. If the client's scope lists a shared Azure or
 Barracuda WAF IP, every other tenant on it shows up as "in scope".
 
-landlord checks each in-scope hostname against the `-d` domains and the client
-names (`-c`, plus any `--name`, and the first label of each `-d` domain). A
-hostname that is under none of the domains and contains none of the names is
-marked **Name unverified**:
+landlord checks each in-scope hostname against the `-d` domains and a set of
+client-name patterns. A hostname that is under none of the domains and matches
+none of the patterns is marked **Name unverified**:
 
 - `scope_report.xlsx` shows it in orange in the In Scope column, with a note.
 - `out_of_scope_for_client.xlsx` lists it as "In-scope IP, name unverified" so
@@ -133,6 +132,30 @@ marked **Name unverified**:
 - It is **not** actively scanned. It's listed in `name_unverified_hosts.txt`
   with its IPs and sources. The IP itself is still scanned, by address, like
   an in-scope IP with no hostname.
+
+**Client-name patterns.** Give the long name with `-c` (or `--name`) and the
+short name with `--short-name`; both are repeatable. landlord builds these
+patterns from them and from the `-d` domains:
+
+| From | Example | Patterns | Matches |
+|---|---|---|---|
+| Long name | `-c "Acme Widget Corporation"` | `acmewidgetcorporation`, `acmewidget` (generic words such as Corp, Group, Inc, Holdings removed) | anywhere in the hostname |
+| | | `acme` (first word), `awc` (acronym) | at the start of a word only |
+| Short name | `--short-name AWX` | `awx` | at the start of a word if under 5 characters, else anywhere |
+| Domain | `-d getacmecorp.co.uk` | `getacmecorp` (the label that names the organization) | anywhere |
+| | | `acme` (get-, -corp, -group, -app... removed) | at the start of a word only |
+
+"At the start of a word" means after a dot, hyphen, digit or the start of the
+name: `acme` matches `acme-vpn` and `acmeportal`, but not `pacmetrics` or
+`guardacme`. Patterns under 3 characters, generic words on their own, and
+common first words ("American", "National", "First") are never used.
+
+Looser patterns mean more hostnames pass the check, and those are actively
+scanned. So landlord shows its work: the console prints every pattern and
+where it came from (`landlord.py --show-patterns --name ... --domain ...`
+prints them without a scan), plus an IN SCOPE BY CLIENT NAME PATTERN section,
+and the scope report's Notes column says which pattern a hostname matched.
+Review those before the active scan.
 
 To confirm one, check its TLS certificate and WHOIS, or just ask the client.
 If it is theirs, add it (or its parent domain) to `-d` and rerun with
@@ -431,7 +454,8 @@ belong to separate businesses under separate contracts, so ask when in doubt.
 | `-d` | FILE or DOMAIN | Seed domains. Repeatable, files and domains can be mixed. Leave it out to run seed prep. |
 | `-o` | DIR | Output folder (default: the current directory). |
 | `-c` / `-a` | "Name" | Client / assessor name on the reports. `-c` is also added to the report file names (`scope_report_Acme_Corp.xlsx`) and to bscope's downloads, and feeds the name check. |
-| `--name` | WORD | Another client name or brand a client hostname may contain (repeatable). See [Name-unverified hosts](#name-unverified-hosts). |
+| `--name` | WORD | Another client name or brand a client hostname may contain (repeatable). Variants are derived from it, as from `-c`. See [Name-unverified hosts](#name-unverified-hosts). |
+| `--short-name` | WORD | The client's short name, acronym or ticker (repeatable). Under 5 characters it must start a word of the hostname. |
 | `--passive-only` | | Discovery and scope report only. Never touches the client. |
 | `--active-only` | | Skip discovery and the scope check. Scan the seeds and scope directly, still limited by `--strict-scope`. Use it once scope is settled. |
 | `--deep` | | Loud, intrusive active scan (see below). |
@@ -598,17 +622,20 @@ they fill the report's Source column.
 landlord.py hostnames.txt scope.txt \
   --json scope_check.json --xlsx scope_report.xlsx \
   --client "Client" --assessor "Your Co" \
-  --domain domains.txt --name "Client"
+  --domain domains.txt --name "Client Long Name" --short-name "CLN"
 ```
 
-- `--domain` (a domain or a file of them) and `--name` turn on the name check:
-  an in-scope hostname outside those domains that doesn't contain a client name
-  is marked **Name unverified** and gets its own console section.
+- `--domain` (a domain or a file of them), `--name` and `--short-name` turn on
+  the name check: an in-scope hostname outside those domains that matches no
+  client-name pattern is marked **Name unverified** and gets its own console
+  section. `--show-patterns` prints the patterns and exits (no files needed).
+  See [Name-unverified hosts](#name-unverified-hosts).
 - `--json` is what step 2 reads. `--xlsx` is the report for the client.
 - `--gcp` adds Google Cloud ranges. `--refresh` re-downloads the cloud ranges
   (they're cached for 7 days).
 - The console lists every host under IN SCOPE, each cloud provider, OUT OF
-  SCOPE, PARTLY IN SCOPE, IN SCOPE BY IP, NAME UNVERIFIED and DID NOT RESOLVE.
+  SCOPE, PARTLY IN SCOPE, the client-name patterns, IN SCOPE BY CLIENT NAME
+  PATTERN, IN SCOPE BY IP, NAME UNVERIFIED and DID NOT RESOLVE.
 
 Send anything out of scope or in a cloud range to the client before you touch it.
 

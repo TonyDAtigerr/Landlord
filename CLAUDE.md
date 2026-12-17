@@ -27,8 +27,8 @@ traffic goes out. Teach, don't automate.
 Landlord is a wrapper around BBOT. It runs passive reconnaissance against a
 client's scope, classifies every hostname against the scope file and the
 cloud providers' published ranges, checks in-scope hostnames against the
-client name (from the `-d` domains, `-c` and `--name`), and exports
-everything to an xlsx. The xlsx is a starting point for human judgment, not
+client name (from the `-d` domains, `-c`, `--name` and `--short-name`), and
+exports everything to an xlsx. The xlsx is a starting point for human judgment, not
 a target list to feed directly into active scanners.
 
 ### The Problem You Are Protecting Against
@@ -353,8 +353,8 @@ or when BBOT finds historical records of other tenants that used to live on
 the IP.
 
 **What Landlord already does:** when it runs with seed domains (`-d`) or
-client names (`-c`, `--name`), it marks these rows **Name unverified** in
-the scope report, lists them as "In-scope IP, name unverified" on the
+client names (`-c`, `--name`, `--short-name`), it marks these rows **Name
+unverified** in the scope report, lists them as "In-scope IP, name unverified" on the
 out-of-scope client workbook, writes them to `name_unverified_hosts.txt`,
 and leaves them out of the active scan. The in-scope IP is still scanned by
 address, because the IP itself was authorized. Your job is to help the
