@@ -773,9 +773,15 @@ err "### STEP 1/4  Passive discovery (BBOT subdomain-enum + dehashed, passive on
 # -rf passive keeps BBOT from touching the client. -em viewdns drops noisy reverse WHOIS.
 # -m dehashed searches DeHashed for leaked credentials on the seed domains. It's
 # API-only, isn't in the subdomain-enum preset, and is skipped when no key is set.
+# scope.report_distance=1: BBOT's scope is the scope file's IPs, so a seed-domain
+# subdomain hosted elsewhere (cloud, CDN, SaaS) is one hop outside it, and by
+# default BBOT finds it but leaves it out of output.json. Reporting one hop out
+# gets those names to landlord. It changes only what is written, not what is
+# touched: the passive scan stays passive, and the active scan keeps its own scope.
+known_opts scope.report_distance=1; PASSIVE_REPORT=("${KNOWN[@]}")
 run_bbot -t "$SCOPE" -s "$SEEDS" \
      -p subdomain-enum "${SECRETS_PRESET[@]}" -m dehashed -rf passive -em viewdns \
-     -c dns.brute_threads="$DNS_QPS" "${BBOT_THROTTLE[@]}" \
+     -c dns.brute_threads="$DNS_QPS" "${PASSIVE_REPORT[@]}" "${BBOT_THROTTLE[@]}" \
      -n "passive_$RUN_ID" -o "$PASSIVE_DIR" -y \
   || die "Passive BBOT scan failed."
 
@@ -785,24 +791,55 @@ fi
 # The passive run the active scan can resume from (this one, or the reused one)
 PASSIVE_ID=${RESUME_ID:-$RUN_ID}
 
-# Every hostname BBOT discovered -> flat list for landlord
+# Hostnames for landlord, with the BBOT module(s) that reported each one for
+# the scope report's Source column:  host <tab> module,module
+# Every in-scope name is kept (the ones on scope IPs whose name isn't the
+# client's feed the name check). Of the names outside scope, only those under
+# a seed domain are kept: the rest are provider names from CNAME chains
+# (*.cloudfront.net, *.azureedge.net) and neighbours on shared hosting.
+# Seed-domain names BBOT saw only outside scope also go to OUTSIDE_HOSTS.
 ALL_HOSTS="$OUT/all_hostnames.txt"
-jq -r 'select(.type=="DNS_NAME") | .data' "$PASSIVE_JSON" \
-  | tr 'A-Z' 'a-z' | sed 's/\.$//; s/^\*\.//' | awk 'NF && !seen[$0]++' | sort > "$ALL_HOSTS"
-HOST_COUNT=$(wc -l < "$ALL_HOSTS" | tr -d ' ')
-err "[+] Discovered $HOST_COUNT unique hostname(s) -> $ALL_HOSTS"
-# The same names with the BBOT module(s) that reported each one, for the
-# Source column of the scope report:  host <tab> module,module
 HOST_SOURCES="$OUT/all_hostnames_sources.tsv"
-jq -r 'select(.type=="DNS_NAME") | [.data, (.module // "")] | @tsv' "$PASSIVE_JSON" \
-  | awk -F'\t' '{
+OUTSIDE_HOSTS="$OUT/seed_hostnames_outside_scope.txt"
+jq -r 'select(.type=="DNS_NAME") | [.data, (.module // ""), (.scope_distance // 0)] | @tsv' "$PASSIVE_JSON" \
+  | awk -F'\t' -v seeds="$SEEDS" -v outside="$OUTSIDE_HOSTS.tmp" '
+    BEGIN {
+      while ((getline s < seeds) > 0) { sub(/^\*\./, "", s); if (s != "") seed[s] = 1 }
+      printf "" > outside
+    }
+    function under_seed(h,   i) {
+      while (h != "") {
+        if (h in seed) return 1
+        i = index(h, "."); if (i == 0) return 0
+        h = substr(h, i + 1)
+      }
+      return 0
+    }
+    {
       h = tolower($1); sub(/\.$/, "", h); sub(/^\*\./, "", h)
       if (h == "") next
+      if ($3 + 0 > 0) { if (!under_seed(h)) next; far[h] = 1 } else near[h] = 1
       if (!(h in src)) { src[h] = ""; order[++n] = h }
       if ($2 != "" && index("," src[h] ",", "," $2 ",") == 0) src[h] = src[h] (src[h] == "" ? "" : ",") $2
     }
-    END { for (i = 1; i <= n; i++) print order[i] "\t" src[order[i]] }' \
+    END {
+      for (i = 1; i <= n; i++) {
+        print order[i] "\t" src[order[i]]
+        if ((order[i] in far) && !(order[i] in near)) print order[i] > outside
+      }
+    }' \
   | sort > "$HOST_SOURCES"
+sort "$OUTSIDE_HOSTS.tmp" > "$OUTSIDE_HOSTS"; rm -f "$OUTSIDE_HOSTS.tmp"
+cut -f1 "$HOST_SOURCES" > "$ALL_HOSTS"
+HOST_COUNT=$(awk 'NF' "$ALL_HOSTS" | wc -l | tr -d ' ')
+err "[+] Discovered $HOST_COUNT unique hostname(s) -> $ALL_HOSTS"
+OUTSIDE_COUNT=$(awk 'NF' "$OUTSIDE_HOSTS" | wc -l | tr -d ' ')
+if [ "$OUTSIDE_COUNT" -gt 0 ]; then
+  err "[!] $OUTSIDE_COUNT hostname(s) under your seed domains are NOT on the scope IPs"
+  err "    (usually cloud, CDN or SaaS hosting). They are in the scope report as"
+  err "    'Review (cloud)' or 'No' and are not scanned. Confirm ownership and scope"
+  err "    with the client before testing them -> $OUTSIDE_HOSTS"
+fi
 # Leaked credentials (DeHashed). bscope shows them in the passive output.
 CRED_COUNT=$(jq -r 'select(.type=="PASSWORD" or .type=="HASHED_PASSWORD" or .type=="USERNAME") | .type' \
   "$PASSIVE_JSON" 2>/dev/null | wc -l | tr -d ' ')

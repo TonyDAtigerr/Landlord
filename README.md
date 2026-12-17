@@ -514,6 +514,10 @@ can paste them straight into the next command.
 - `name_unverified_hosts.txt`: hostnames on an in-scope IP that match none of
   the `-d` domains or client names. Not scanned. See
   [Name-unverified hosts](#name-unverified-hosts).
+- `seed_hostnames_outside_scope.txt`: hostnames under the seed domains that
+  are not on the scope IPs (usually cloud, CDN or SaaS hosting). They are in the
+  scope report as Review (cloud) or No and are not scanned. Confirm them with
+  the client.
 - `out_of_scope_ips.txt`: just the out-of-scope IPs.
 - `split_hosts.txt`: in-scope hostnames that also resolve to IPs outside
   scope, with both sets of IPs. See [Partly in-scope hosts](#partly-in-scope-hosts).
@@ -915,14 +919,33 @@ The scope file is the target (`-t`) and the domains are the seeds (`-s`).
 reverse-WHOIS module. `-m dehashed` adds the DeHashed credential search, which
 the `subdomain-enum` preset doesn't include.
 
+`scope.report_distance=1` matters. BBOT's scope here is the scope file's IPs, so
+a seed-domain subdomain hosted somewhere else (Cloudflare, Azure, AWS, a SaaS
+platform) is one hop outside scope. By default BBOT finds it but leaves it out of
+`output.json`, and it never reaches the scope report. Reporting one hop out
+keeps it. It changes only what BBOT writes, not what it touches.
+
 ```bash
 bbot -t scope_ips.txt -s seeds.txt \
      -p subdomain-enum -m dehashed -rf passive -em viewdns \
-     -c dns.brute_threads=500 \
+     -c dns.brute_threads=500 scope.report_distance=1 \
      -n passive -o 01_passive -y
+```
 
-jq -r 'select(.type=="DNS_NAME") | .data' 01_passive/passive/output.json \
-  | tr 'A-Z' 'a-z' | sed 's/\.$//; s/^\*\.//' | awk 'NF && !seen[$0]++' | sort > all_hostnames.txt
+One hop out also brings in names that aren't the client's: provider hostnames
+from CNAME chains (`*.cloudfront.net`, `*.azureedge.net`) and neighbours on
+shared hosting. Keep every in-scope name, but keep an out-of-scope name only if
+it is under a seed domain:
+
+```bash
+jq -r 'select(.type=="DNS_NAME") | [.data, (.scope_distance // 0)] | @tsv' 01_passive/passive/output.json \
+  | awk -F'\t' -v seeds=seeds.txt '
+      BEGIN { while ((getline s < seeds) > 0) if (s != "") seed[s] = 1 }
+      function under_seed(h,  i) { while (h != "") { if (h in seed) return 1
+                                     i = index(h, "."); if (!i) return 0; h = substr(h, i + 1) } return 0 }
+      { h = tolower($1); sub(/\.$/, "", h); sub(/^\*\./, "", h)
+        if (h != "" && ($2 + 0 == 0 || under_seed(h))) print h }' \
+  | sort -u > all_hostnames.txt
 ```
 
 </details>

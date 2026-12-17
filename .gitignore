@@ -37,6 +37,7 @@ js_endpoints_detailed.tsv
 js_secrets.txt
 all_hostnames_sources.tsv
 name_unverified_hosts.txt
+seed_hostnames_outside_scope.txt
 # -c "Client" adds the client name to report file names
 scope_report_*.xlsx
 scope_check_*.json

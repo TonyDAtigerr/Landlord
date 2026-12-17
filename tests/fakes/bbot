@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Stand-in for BBOT used by the offline tests. Records its arguments (one call
 # per line in $BBOT_LOG) and writes a small, realistic output.json to
-# <-o>/<-n>/output.json: DNS names for the passive scan; ports, URLs, a page
+# <-o>/<-n>/output.json: DNS names for the passive scan (two of them one hop
+# outside scope: a client subdomain and a provider name); ports, URLs, a page
 # title and a finding for the active scan. With $FAKE_JS_BASE set (a local web
 # server), the active scan also reports that server's JavaScript files.
 printf 'bbot' >> "${BBOT_LOG:-/dev/null}"
@@ -32,6 +33,8 @@ case $name in
 {"type":"SCAN","data":"x","module":"TARGET","tags":[],"scope_distance":0}
 {"type":"DNS_NAME","data":"localhost","host":"localhost","module":"TARGET","tags":["in-scope"],"scope_distance":0}
 {"type":"DNS_NAME","data":"8.8.8.8","host":"8.8.8.8","module":"crt","tags":[],"scope_distance":0}
+{"type":"DNS_NAME","data":"app.acmecorp.example","host":"app.acmecorp.example","module":"crt","tags":[],"scope_distance":1}
+{"type":"DNS_NAME","data":"edge.cdnprovider.example","host":"edge.cdnprovider.example","module":"dnsresolve","tags":[],"scope_distance":1}
 EOF
     ;;
   active_*)

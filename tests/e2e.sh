@@ -40,6 +40,22 @@ check "bscope.sh written" test -x bscope.sh
 check "summary printed" has out.log "Done. Run"
 check "active scan used --strict-scope" has bbot_calls.log "--strict-scope"
 check "jsluice missing -> skipped with a hint" has out.log "jsluice not installed"
+check "passive scan reports one hop outside scope" has bbot_calls.log "scope.report_distance=1"
+check "out-of-scope name under no seed domain dropped" hasnt all_hostnames.txt "app.acmecorp.example"
+check "provider name dropped" hasnt all_hostnames.txt "edge.cdnprovider.example"
+check "no outside-scope warning without such names" hasnt out.log "NOT on the scope IPs"
+
+scenario "seed-domain names outside the scope IPs" outside
+printf 'localhost\nacmecorp.example\n' > domains.txt
+recon -s scope_ips.txt -d domains.txt -y --no-serve --no-tmux --passive-only
+check "exits 0" rc_is 0
+check "seed-domain name outside scope goes to landlord" has all_hostnames.txt "app.acmecorp.example"
+check "its source is kept" has all_hostnames_sources.tsv "app.acmecorp.example	crt"
+check "provider name still dropped" hasnt all_hostnames.txt "edge.cdnprovider.example"
+check "in-scope names still kept" has all_hostnames.txt "localhost"
+check "outside-scope list written" lines seed_hostnames_outside_scope.txt 1
+check "outside-scope warning printed" has out.log "1 hostname(s) under your seed domains are NOT on the scope IPs"
+check "not an active target" hasnt inscope_hostnames.txt "app.acmecorp.example"
 
 scenario "passive only, then --resume" resume
 recon -s scope_ips.txt -d domains.txt -c "Acme Corp" --passive-only --no-serve --no-tmux
