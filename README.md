@@ -499,7 +499,7 @@ Azure Front Door. By default it isn't scanned and goes to the out-of-scope
 sheet instead. Pass `--trust-seeds` to scan it anyway:
 
 ```bash
-./recon.sh -s scope_ips.txt -d domains.txt --trust-seeds -c "Client Name" -a "Your Company"
+./recon.sh -s scope_ips.txt -d domains.txt --trust-seeds -c "Client Name" --short-name CN -a "Your Company"
 ```
 
 - **Exact domains only.** `client.com` is scanned, but a discovered
