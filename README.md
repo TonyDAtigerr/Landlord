@@ -712,7 +712,13 @@ report.py reads findings through bscope.py, so keep the two in the same folder.
 ## Operating notes
 
 - **Keep the authorization paper trail** (signed scope, emails) in the engagement folder.
-- **Update nuclei templates** before each engagement: `nuclei -update-templates`.
+- **Nuclei templates update themselves.** At the start of every active scan,
+  BBOT updates the templates in its own folder
+  (`~/.bbot/tools/nuclei-state/templates`). Running `nuclei -update-templates`
+  yourself doesn't touch that folder. If the update fails (no internet), the
+  scan uses the templates from the last successful update. BBOT pins the
+  nuclei program's version itself, so updating the program by hand has no
+  effect either.
 - **Refresh cloud ranges** for a formal assessment: `landlord.py ... --refresh`.
 - **Watch rate limits and WAFs.** The heavy presets can get your IP blocked or
   trip the client's SOC. Slow down with `--dns-qps` and BBOT's web rate limits.
