@@ -56,6 +56,10 @@
 #   --short-name W  the client's short name, acronym or ticker (repeatable).
 #                   Under 5 characters it must start a word of the hostname
 #                   ("ACME" matches acme-vpn and acmeportal, not pacmetrics)
+#                   The name check also looks each -d domain up on azmap.dev
+#                   and adds the Microsoft 365 tenant's brand and tenant names,
+#                   so it works even without -c / --name / --short-name. The
+#                   names found are printed; test-looking tenants are skipped.
 #   -a "Name"       assessor/company name for the landlord report
 #   --gcp           also classify Google Cloud ranges in landlord
 #   --trust-seeds   the client authorized the -d domains themselves: actively scan
@@ -762,7 +766,9 @@ LAND_CLIENT=(); [ -n "$CLIENT" ] && LAND_CLIENT=(--client "$CLIENT")
 LAND_ASSESSOR=(); [ -n "$ASSESSOR" ] && LAND_ASSESSOR=(--assessor "$ASSESSOR")
 # Client-name check: the seeds are the client's domains; -c and --name are
 # names a hostname of theirs may contain.
-LAND_NAMES=(--domain "$SEEDS"); [ -n "$CLIENT" ] && LAND_NAMES+=(--name "$CLIENT")
+# --azmap adds the brand and tenant names of each seed domain's Microsoft 365
+# tenant (a passive lookup on azmap.dev; landlord prints what it found).
+LAND_NAMES=(--domain "$SEEDS" --azmap); [ -n "$CLIENT" ] && LAND_NAMES+=(--name "$CLIENT")
 for n in ${NAMES[@]+"${NAMES[@]}"}; do LAND_NAMES+=(--name "$n"); done
 for n in ${SHORT_NAMES[@]+"${SHORT_NAMES[@]}"}; do LAND_NAMES+=(--short-name "$n"); done
 

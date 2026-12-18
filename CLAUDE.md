@@ -27,8 +27,9 @@ traffic goes out. Teach, don't automate.
 Landlord is a wrapper around BBOT. It runs passive reconnaissance against a
 client's scope, classifies every hostname against the scope file and the
 cloud providers' published ranges, checks in-scope hostnames against the
-client name (from the `-d` domains, `-c`, `--name` and `--short-name`), and
-exports everything to an xlsx. The xlsx is a starting point for human judgment, not
+client name (from the `-d` domains, `-c`, `--name`, `--short-name` and the
+domains' Microsoft 365 tenant names on azmap.dev), and exports everything to
+an xlsx. The xlsx is a starting point for human judgment, not
 a target list to feed directly into active scanners.
 
 ### The Problem You Are Protecting Against

@@ -34,6 +34,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 from netaddr import IPAddress, IPNetwork, IPRange, IPSet, AddrFormatError
@@ -246,7 +247,7 @@ GENERIC_WORDS = LEGAL_WORDS | FILLER_WORDS | {
     "group", "holdings", "holding", "international", "intl", "global", "worldwide",
     "enterprises", "enterprise", "partners", "associates", "solutions", "services",
     "systems", "technologies", "technology", "tech", "software", "labs", "lab",
-    "research", "consulting", "networks", "network", "industries", "brands",
+    "research", "consulting", "networks", "network", "industries", "brands", "corporate",
     "usa", "us", "america", "na", "hq", "online", "digital", "cloud",
 }
 # Common first words that say nothing about which company it is: "American",
@@ -256,6 +257,7 @@ COMMON_FIRST_WORDS = {
     "west", "central", "pacific", "atlantic", "new", "best", "smart", "blue", "red",
     "green", "star", "city", "state", "bank", "capital", "premier", "advanced",
     "applied", "integrated", "standard", "universal", "royal", "great", "metro",
+    "internet", "data", "info", "cyber", "secure", "total", "pro", "one", "web", "net",
 }
 # Affixes stripped from domain labels: getacme.com, acmeapp.com, acmecorp.com.
 # Three characters or more only: "co", "as" or "my" would cut real words
@@ -307,7 +309,7 @@ def strip_domain_affixes(label):
     return core
 
 
-def name_patterns(names=None, domains=None, short_names=None):
+def name_patterns(names=None, domains=None, short_names=None, tenants=None):
     """Build the client-name patterns a hostname is checked against.
 
     Returns {pattern: (origin, mode)}: origin says where it came from (shown
@@ -324,6 +326,9 @@ def name_patterns(names=None, domains=None, short_names=None):
       domain     (-d, "getacmecorp.co.uk")
         organization label   getacmecorp
         without affixes      acme            (get-, -corp, -group, ...; word-start only)
+      azmap tenant (tenants, from azmap_tenants)
+        brand name           as a long name
+        tenant name          as a domain label ("acmecorp" from acmecorp.onmicrosoft.com)
 
     Patterns of CONTAINS_MIN+ characters match anywhere in the hostname;
     shorter ones, first words and acronyms must start a word of it.
@@ -346,11 +351,10 @@ def name_patterns(names=None, domains=None, short_names=None):
         core = [w for w in _words(name) if w not in GENERIC_WORDS]
         if core:
             add("".join(core), tag)
-    for name in names or []:
+    def add_long(name, tag):
         words = _words(name)
         if not words:
-            continue
-        tag = "name '%s'" % name.strip()
+            return
         add("".join(words), tag)
         core = [w for w in words if w not in GENERIC_WORDS]
         if core:
@@ -361,16 +365,123 @@ def name_patterns(names=None, domains=None, short_names=None):
         for ws in (named, [w for w in named if w not in LEGAL_WORDS], core):
             if len(ws) >= 2:
                 add("".join(w[0] for w in ws), tag + " acronym", word_only=True)
-    for d in sorted(domains or []):
-        if all(p.isdigit() for p in d.split(".")):
-            continue          # an IP in the seeds list
-        label = registrable_label(d)
-        tag = "domain %s" % d
+
+    def add_label(label, tag):
         add(_squash(label), tag)
         core = strip_domain_affixes(label)
         if core != _squash(label):
             add(core, tag + " without generic affixes", word_only=True)
+
+    for name in names or []:
+        add_long(name, "name '%s'" % name.strip())
+    for t in tenants or []:
+        seen = ", ".join(t["domains"])
+        if t.get("brand"):
+            add_long(t["brand"], "azmap brand '%s' (%s)" % (t["brand"], seen))
+        if t.get("tenant"):
+            add_label(t["tenant"], "azmap tenant '%s' (%s)" % (t["tenant"], seen))
+    for d in sorted(domains or []):
+        if all(p.isdigit() for p in d.split(".")):
+            continue          # an IP in the seeds list
+        add_label(registrable_label(d), "domain %s" % d)
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Client names from Microsoft 365 (azmap.dev)
+# --------------------------------------------------------------------------- #
+# azmap.dev maps a domain to the Microsoft 365 / Entra tenant it is registered
+# in: the tenant's brand name ("Acme Widget Corporation") and its tenant name
+# (the "acmewidget" of acmewidget.onmicrosoft.com). LANDLORD_AZMAP_URL points
+# the lookup elsewhere (the offline tests use a local server).
+AZMAP_URL = "https://azmap.dev/api/tenant?domain={domain}"
+# Words that mark a test / default tenant rather than the company's real one.
+# Any tenant can claim a domain, so azmap sometimes returns these.
+SUSPECT_WORDS = {"test", "testing", "demo", "trial", "sandbox", "dev", "poc", "default", "directory"}
+
+
+def azmap_lookup(domain, timeout=15):
+    """Look domain up on azmap.dev: (record, None) or (None, reason)."""
+    url = os.environ.get("LANDLORD_AZMAP_URL", AZMAP_URL).format(domain=quote(domain))
+    try:
+        resp = requests.get(url, timeout=timeout, headers={"User-Agent": "landlord/" + __version__})
+    except requests.RequestException as e:
+        return None, "lookup failed (%s)" % e.__class__.__name__
+    if resp.status_code == 404:
+        return None, "no Microsoft 365 tenant"
+    if not resp.ok:
+        return None, "lookup failed (HTTP %d)" % resp.status_code
+    try:
+        data = resp.json()
+    except ValueError:
+        return None, "lookup failed (not JSON)"
+    if not isinstance(data, dict) or not data.get("tenant_id"):
+        return None, "no Microsoft 365 tenant"
+    return data, None
+
+
+def suspect_name(name):
+    """Why a tenant name looks like a test / default tenant, or None."""
+    words = _words(name or "")
+    hits = [w for w in words if w in SUSPECT_WORDS]
+    if hits:
+        return "contains '%s'" % hits[0]
+    if any(re.search(r"\d{4,}", w) for w in words):
+        return "contains a long number"
+    if "_" in (name or ""):
+        return "contains '_'"
+    return None
+
+
+def azmap_tenants(domains, threads=8):
+    """Look every client domain up on azmap.dev and group the answers by tenant.
+
+    Returns (tenants, misses). tenants is a list of {"id", "brand", "tenant",
+    "domains", "suspect"}: one per Microsoft 365 tenant, with the client domains
+    registered in it. suspect is None, or why the tenant looks like a test or
+    default tenant (its names are then not used). misses maps each domain that
+    has no tenant, or whose lookup failed, to the reason.
+    """
+    todo = sorted(d for d in domains if not all(p.isdigit() for p in d.split(".")))
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        answers = list(pool.map(azmap_lookup, todo))
+    by_id, misses = {}, {}
+    for d, (rec, err) in zip(todo, answers):
+        if err:
+            misses[d] = err
+            continue
+        t = by_id.setdefault(rec["tenant_id"], {
+            "id": rec["tenant_id"],
+            "brand": (rec.get("brand_name") or "").strip(),
+            "tenant": (rec.get("tenant_name") or "").strip(),
+            "domains": [],
+        })
+        t["domains"].append(d)
+    tenants = sorted(by_id.values(), key=lambda t: (-len(t["domains"]), t["brand"]))
+    for t in tenants:
+        t["suspect"] = suspect_name(t["brand"]) or suspect_name(t["tenant"])
+    return tenants, misses
+
+
+def print_azmap(tenants, misses):
+    """Print what azmap.dev said about the client domains, with warnings."""
+    print("CLIENT NAMES FROM MICROSOFT 365 (azmap.dev)  [%d tenant(s)]" % len(tenants))
+    print("*" * 60)
+    for t in tenants:
+        state = "NOT USED: looks like a test or default tenant (%s)" % t["suspect"] if t["suspect"] else "used"
+        print("  brand: %-35s tenant: %-22s %s" % (t["brand"] or "-", t["tenant"] or "-", state))
+        print("    for: %s" % ", ".join(t["domains"]))
+    for d in sorted(misses):
+        print("  %-42s %s" % (d, misses[d]))
+    used = [t for t in tenants if not t["suspect"]]
+    if len(used) > 1:
+        print("  WARNING: the client domains belong to %d different Microsoft 365 tenants." % len(used))
+        print("  Usually subsidiaries or acquisitions, but a domain can also sit in someone")
+        print("  else's tenant. Check that each brand above is your client.")
+    if not tenants:
+        print("  No Microsoft 365 tenant found: the name check uses -c, --name, --short-name")
+        print("  and the domains only.")
+    print()
 
 
 def name_match(host, domains, patterns):
@@ -792,6 +903,9 @@ def main():
     ap.add_argument("--short-name", action="append", metavar="NAME",
                     help="client's short name, acronym or ticker, e.g. 'AWC' (repeatable). "
                          "Under 5 characters it must start a word of the hostname")
+    ap.add_argument("--azmap", action="store_true",
+                    help="also take client names from the Microsoft 365 tenant of each --domain "
+                         "(azmap.dev): its brand name and tenant name are added to the name check")
     ap.add_argument("--show-patterns", action="store_true",
                     help="print the client-name patterns built from --domain / --name / "
                          "--short-name, then exit")
@@ -800,7 +914,11 @@ def main():
     args = ap.parse_args()
 
     domains = load_domains(args.domain)
-    patterns = name_patterns(args.name, domains, args.short_name)
+    tenants, misses = azmap_tenants(domains) if args.azmap and domains else ([], {})
+    if args.azmap and not args.quiet:
+        print_azmap(tenants, misses)
+    patterns = name_patterns(args.name, domains, args.short_name,
+                             [t for t in tenants if not t["suspect"]])
     if args.show_patterns:
         print_patterns(domains, patterns)
         return
@@ -900,6 +1018,7 @@ def main():
     if args.json:
         Path(args.json).write_text(json.dumps({
             "results": results,
+            "azmap": {"tenants": tenants, "no_tenant": misses},
             "unresolved": unresolved,
             "unresolved_sources": {h: sources[h] for h in unresolved},
         }, indent=2))

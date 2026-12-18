@@ -27,6 +27,9 @@ cp "$ROOT/tests/fakes/bbot" "$ROOT/tests/fakes/landlord.py" "$WORK/bin/"
 chmod +x "$WORK/bin/"*
 export PATH="$WORK/bin:$PATH"
 export RECON_NO_TMUX=1
+# landlord's azmap.dev lookup: a closed local port, so the tests stay offline.
+# Scenarios that need answers point it at a local server instead.
+export LANDLORD_AZMAP_URL="http://127.0.0.1:9/{domain}"
 
 FAILS=()
 section() { echo; echo "== $1"; }

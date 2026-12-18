@@ -45,11 +45,25 @@ check "out-of-scope name under no seed domain dropped" hasnt all_hostnames.txt "
 check "provider name dropped" hasnt all_hostnames.txt "edge.cdnprovider.example"
 check "no outside-scope warning without such names" hasnt out.log "NOT on the scope IPs"
 
+check "azmap unreachable: the run carries on" has out.log "lookup failed"
+
 scenario "seed-domain names outside the scope IPs" outside
 printf 'localhost\nacmecorp.example\n' > domains.txt
-recon -s scope_ips.txt -d domains.txt -c "Acme Widget Corporation" --short-name AWX \
+# A local stand-in for azmap.dev: every domain is in one Microsoft 365 tenant.
+mkdir -p azmap
+echo '{"tenant_id":"00000000-0000-0000-0000-000000000001","tenant_name":"acmeholdings","brand_name":"Acme Holdings","domain":"acmecorp.example","related_count":1}' > azmap/tenant.json
+AZPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+(cd azmap && exec python3 -m http.server "$AZPORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+AZPID=$!
+for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$AZPORT/tenant.json" && break; sleep 0.1; done
+LANDLORD_AZMAP_URL="http://127.0.0.1:$AZPORT/tenant.json?domain={domain}" \
+  recon -s scope_ips.txt -d domains.txt -c "Acme Widget Corporation" --short-name AWX \
   -y --no-serve --no-tmux --passive-only
+kill "$AZPID" 2>/dev/null; wait "$AZPID" 2>/dev/null
 check "exits 0" rc_is 0
+check "azmap brand shown" has out.log "brand: Acme Holdings"
+check "azmap names feed the name check" has out.log "azmap brand 'Acme Holdings'"
+check "your -c name still used" has out.log "name 'Acme Widget Corporation'"
 check "--short-name reaches landlord" has out.log "short name 'AWX'"
 check "long-name variants built" has out.log "name 'Acme Widget Corporation' without generic words"
 check "seed-domain name outside scope goes to landlord" has all_hostnames.txt "app.acmecorp.example"

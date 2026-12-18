@@ -157,6 +157,90 @@ class LandlordTests(unittest.TestCase):
         row = list(ws.iter_rows(min_row=2, values_only=True))[0]
         self.assertIn("Client name match: 'acme'", row[head.index("Notes")])
 
+    def azmap_server(self):
+        """Serve canned azmap.dev answers on localhost; point landlord at it."""
+        import http.server
+        import threading
+        from urllib.parse import parse_qs, urlparse
+        acme = {"tenant_id": "t-acme", "tenant_name": "acmewidget", "brand_name": "Acme Widget Corporation"}
+        answers = {
+            "acme.example": (200, acme),
+            "acmewidget.example": (200, acme),
+            "subsidiary.example": (200, {"tenant_id": "t-sub", "tenant_name": None,
+                                         "brand_name": "Widget Subsidiary Ltd"}),
+            "claimed.example": (200, {"tenant_id": "t-test", "tenant_name": "testtest06102020mm",
+                                      "brand_name": "test_test_06102020MM"}),
+            "none.example": (404, {"error": "DOMAIN_NOT_FOUND"}),
+            "broken.example": (500, {}),
+        }
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                d = parse_qs(urlparse(self.path).query).get("domain", [""])[0]
+                code, body = answers.get(d, (404, {}))
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        old = os.environ.get("LANDLORD_AZMAP_URL")
+        os.environ["LANDLORD_AZMAP_URL"] = "http://127.0.0.1:%d/api/tenant?domain={domain}" % srv.server_port
+        self.addCleanup(lambda: os.environ.pop("LANDLORD_AZMAP_URL") if old is None
+                        else os.environ.__setitem__("LANDLORD_AZMAP_URL", old))
+
+    def test_azmap_tenants(self):
+        self.azmap_server()
+        tenants, misses = landlord.azmap_tenants(
+            {"acme.example", "acmewidget.example", "subsidiary.example", "claimed.example",
+             "none.example", "broken.example", "203.0.113.5"})
+        by_id = {t["id"]: t for t in tenants}
+        self.assertEqual(by_id["t-acme"]["domains"], ["acme.example", "acmewidget.example"])
+        self.assertIsNone(by_id["t-acme"]["suspect"])
+        self.assertEqual(by_id["t-sub"]["tenant"], "")                 # null tenant_name
+        self.assertIsNotNone(by_id["t-test"]["suspect"])              # test tenant flagged
+        self.assertEqual(misses["none.example"], "no Microsoft 365 tenant")
+        self.assertIn("HTTP 500", misses["broken.example"])
+        self.assertNotIn("203.0.113.5", misses)                       # IPs aren't looked up
+
+    def test_azmap_names_feed_the_name_check(self):
+        tenants = [{"brand": "Acme Widget Corporation", "tenant": "acmewidgetco",
+                    "domains": ["acme.example"], "suspect": None}]
+        pats = landlord.name_patterns(None, {"acme.example"}, None, tenants)
+        self.assertIn("azmap brand", pats["acmewidget"][0])
+        self.assertIn("azmap tenant 'acmewidgetco'", pats["acmewidgetco"][0])
+        m = landlord.name_match("vpn.acmewidget-eu.hosting.example", {"acme.example"}, pats)
+        self.assertIn("'acmewidget'", m)
+
+    def test_suspect_names(self):
+        self.assertIsNotNone(landlord.suspect_name("test_test_06102020MM"))
+        self.assertIsNotNone(landlord.suspect_name("Default Directory"))
+        self.assertIsNotNone(landlord.suspect_name("contoso12345"))
+        self.assertIsNone(landlord.suspect_name("Acme Widget Corporation"))
+        self.assertIsNone(landlord.suspect_name("Attestation Partners"))   # "test" inside a word
+
+    def test_azmap_cli_output(self):
+        self.azmap_server()
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "landlord.py"), "--show-patterns", "--azmap",
+                            "--domain", "acme.example", "--domain", "subsidiary.example",
+                            "--domain", "claimed.example", "--domain", "none.example"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=os.environ.copy())
+        out = r.stdout.decode(errors="replace")
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("brand: Acme Widget Corporation", out)
+        self.assertIn("NOT USED: looks like a test or default tenant", out)
+        self.assertIn("2 different Microsoft 365 tenants", out)
+        self.assertIn("none.example", out)
+        self.assertNotIn("testtest", out.split("CLIENT NAME CHECK")[1])   # not a pattern
+
     def test_show_patterns(self):
         r = subprocess.run([sys.executable, os.path.join(ROOT, "landlord.py"), "--show-patterns",
                             "--name", "Acme Widget Corporation", "--short-name", "AWX",

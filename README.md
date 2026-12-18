@@ -144,6 +144,24 @@ patterns from them and from the `-d` domains:
 | Short name | `--short-name AWX` | `awx` | at the start of a word if under 5 characters, else anywhere |
 | Domain | `-d getacmecorp.co.uk` | `getacmecorp` (the label that names the organization) | anywhere |
 | | | `acme` (get-, -corp, -group, -app... removed) | at the start of a word only |
+| Microsoft 365 (azmap.dev) | brand "Acme Holdings", tenant `acmeholdings` | the brand as a long name, the tenant name as a domain label | as above |
+
+**Names from Microsoft 365.** recon.sh also looks each `-d` domain up on
+[azmap.dev](https://azmap.dev), which returns the Microsoft 365 tenant the
+domain is registered in: its brand name and its tenant name (the `acmeholdings`
+of `acmeholdings.onmicrosoft.com`). Both are added to the name check, so it
+works even if you give no names, and catches the spelling the client uses
+themselves. Your `-c` name still goes on the reports. landlord prints what it
+found before the scope check, and:
+
+- skips a tenant whose names look like a test or default tenant
+  (`test_test_06102020MM`, "Default Directory"): any tenant can claim a domain;
+- warns when the domains sit in more than one tenant (subsidiaries,
+  acquisitions, or a domain in someone else's tenant: check each brand);
+- lists domains with no Microsoft 365 tenant. Those clients get no names from
+  azmap, only from `-c`, `--short-name` and the domains.
+
+The lookup is passive, but it does send the seed domains to azmap.dev.
 
 "At the start of a word" means after a dot, hyphen, digit or the start of the
 name: `acme` matches `acme-vpn` and `acmeportal`, but not `pacmetrics` or
@@ -623,13 +641,15 @@ they fill the report's Source column.
 landlord.py hostnames.txt scope.txt \
   --json scope_check.json --xlsx scope_report.xlsx \
   --client "Client" --assessor "Your Co" \
-  --domain domains.txt --name "Client Long Name" --short-name "CLN"
+  --domain domains.txt --name "Client Long Name" --short-name "CLN" --azmap
 ```
 
 - `--domain` (a domain or a file of them), `--name` and `--short-name` turn on
   the name check: an in-scope hostname outside those domains that matches no
   client-name pattern is marked **Name unverified** and gets its own console
-  section. `--show-patterns` prints the patterns and exits (no files needed).
+  section. `--azmap` adds the names of each domain's Microsoft 365 tenant
+  (from azmap.dev; recon.sh always passes it). `--show-patterns` prints the
+  patterns and exits (no files needed).
   See [Name-unverified hosts](#name-unverified-hosts).
 - `--json` is what step 2 reads. `--xlsx` is the report for the client.
 - `--gcp` adds Google Cloud ranges. `--refresh` re-downloads the cloud ranges
